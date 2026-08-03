@@ -42,24 +42,121 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       .replace('https://image.tmdb.org/t/p/w780', '');
   };
 
-  // Watch Progress Listener from VidAPI Player
+  const handleEpisodeChange = (s: number, e: number) => {
+    const duration = localDuration || (details?.episode_run_time?.[0] || 45) * 60;
+    
+    saveProgress({
+      tmdb_id: tmdbId,
+      media_type: type,
+      title: title,
+      poster_path: getCleanPath(posterPath || details?.poster_url),
+      backdrop_path: getCleanPath(backdropPath || details?.backdrop_url),
+      season: currentSeason,
+      episode: currentEpisode,
+      progress_seconds: Math.floor(localProgress),
+      duration_seconds: Math.floor(duration)
+    });
+
+    setCurrentSeason(s);
+    setCurrentEpisode(e);
+    setLocalProgress(0);
+    progressRef.current = 0;
+    if (window.innerWidth < 768) setShowEpisodeList(false);
+  };
+
+  const handleClose = () => {
+    const duration = durationRef.current || (type === 'movie' 
+      ? (details?.runtime || 120) * 60 
+      : (details?.episode_run_time?.[0] || 45) * 60);
+
+    saveProgress({
+      tmdb_id: tmdbId,
+      media_type: type,
+      title: title,
+      poster_path: getCleanPath(posterPath || details?.poster_url),
+      backdrop_path: getCleanPath(backdropPath || details?.backdrop_url),
+      season: type === 'tv' ? currentSeason : 0,
+      episode: type === 'tv' ? currentEpisode : 0,
+      progress_seconds: Math.floor(progressRef.current),
+      duration_seconds: Math.floor(duration)
+    });
+    onClose();
+  };
+
+  // Watch Progress Listener from Videasy Player
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      // VidAPI uses postMessage to send current watch position
-      if (event.data?.type === 'MEDIA_DATA' && event.data?.data) {
-        const { progress } = event.data.data;
-        if (progress) {
-          progressRef.current = progress.watched;
-          durationRef.current = progress.duration;
-          setLocalProgress(progress.watched);
-          setLocalDuration(progress.duration);
+      let msg: any = event.data;
+      if (typeof msg === 'string') {
+        try {
+          msg = JSON.parse(msg);
+        } catch (e) {
+          return;
+        }
+      }
+      if (!msg || typeof msg !== 'object') return;
+
+      let watched: number | undefined;
+      let dur: number | undefined;
+
+      if (msg.data && typeof msg.data === 'object') {
+        if (msg.data.progress && typeof msg.data.progress === 'object') {
+          watched = msg.data.progress.watched ?? msg.data.progress.currentTime ?? msg.data.progress.time;
+          dur = msg.data.progress.duration;
+        } else if (typeof msg.data.progress === 'number') {
+          watched = msg.data.progress;
+          dur = msg.data.duration;
+        } else {
+          watched = msg.data.currentTime ?? msg.data.time ?? msg.data.watched ?? msg.data.position ?? msg.data.seconds;
+          dur = msg.data.duration ?? msg.data.totalDuration ?? msg.data.length;
+        }
+      } else if (msg.progress && typeof msg.progress === 'object') {
+        watched = msg.progress.watched ?? msg.progress.currentTime ?? msg.progress.time;
+        dur = msg.progress.duration;
+      } else if (typeof msg.progress === 'number') {
+        watched = msg.progress;
+        dur = msg.duration;
+      } else if (
+        msg.currentTime !== undefined ||
+        msg.time !== undefined ||
+        msg.watched !== undefined ||
+        msg.position !== undefined ||
+        msg.seconds !== undefined
+      ) {
+        watched = msg.currentTime ?? msg.time ?? msg.watched ?? msg.position ?? msg.seconds;
+        dur = msg.duration ?? msg.totalDuration ?? msg.length;
+      }
+
+      if (typeof watched === 'number' && !isNaN(watched) && watched >= 0) {
+        progressRef.current = watched;
+        setLocalProgress(watched);
+        if (typeof dur === 'number' && !isNaN(dur) && dur > 0) {
+          durationRef.current = dur;
+          setLocalDuration(dur);
+        }
+      }
+
+      if (
+        msg.type === 'nextEpisode' ||
+        msg.event === 'nextEpisode' ||
+        msg.action === 'nextEpisode' ||
+        msg.type === 'NEXT_EPISODE'
+      ) {
+        const nextEp = seasonDetails?.episodes?.find((e: any) => e.episode_number === currentEpisode + 1);
+        if (nextEp) {
+          handleEpisodeChange(currentSeason, nextEp.episode_number);
+        } else if (details?.seasons) {
+          const nextSeason = details.seasons.find((s: any) => s.season_number === currentSeason + 1);
+          if (nextSeason) {
+            handleEpisodeChange(nextSeason.season_number, 1);
+          }
         }
       }
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, []);
+  }, [currentSeason, currentEpisode, seasonDetails, details]);
 
   // Initialize localProgress and ref correctly when startTime changes
   useEffect(() => {
@@ -152,44 +249,22 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     };
   }, [tmdbId, type, currentSeason, currentEpisode, title, posterPath, backdropPath, details]);
 
+  const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
   const playerUrl = type === 'movie'
-    ? `https://vaplayer.ru/embed/movie/${tmdbId}?primaryColor=e40914&secondaryColor=a2a2a2&iconColor=eefdec&icons=default&player=nf&title=true&poster=true&autoplay=true&nextbutton=true&startAt=${startTime}`
-    : `https://vaplayer.ru/embed/tv/${tmdbId}/${currentSeason}/${currentEpisode}?primaryColor=e40914&secondaryColor=a2a2a2&iconColor=eefdec&icons=default&player=nf&title=true&poster=true&autoplay=true&nextbutton=true&startAt=${startTime}`;
+    ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
+    : `https://player.videasy.net/tv/${tmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        handleClose();
       } else if (e.key.toLowerCase() === 'l' || e.key.toLowerCase() === 'e') {
         if (type === 'tv') setShowEpisodeList(prev => !prev);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, type]);
-
-  const handleEpisodeChange = (s: number, e: number) => {
-    // Save progress of current episode before switching
-    const duration = localDuration || (details?.episode_run_time?.[0] || 45) * 60;
-    
-    // Use the saveProgress mutation directly for synchronous-looking but reliable saving during the session
-    saveProgress({
-      tmdb_id: tmdbId,
-      media_type: type,
-      title: title,
-      poster_path: getCleanPath(posterPath || details?.poster_url),
-      backdrop_path: getCleanPath(backdropPath || details?.backdrop_url),
-      season: currentSeason,
-      episode: currentEpisode,
-      progress_seconds: Math.floor(localProgress),
-      duration_seconds: Math.floor(duration)
-    });
-
-    setCurrentSeason(s);
-    setCurrentEpisode(e);
-    setLocalProgress(0);
-    if (window.innerWidth < 768) setShowEpisodeList(false);
-  };
+  }, [type, details, currentSeason, currentEpisode, title, posterPath, backdropPath]);
 
   const filteredEpisodes = seasonDetails?.episodes?.filter((ep: any) => 
     ep.name.toLowerCase().includes(episodeSearch.toLowerCase()) ||
@@ -210,7 +285,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           <div className="absolute top-0 left-0 right-0 z-50 h-20 px-6 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/40 to-transparent pointer-events-none">
             <div className="flex items-center gap-6 pointer-events-auto">
               <button
-                onClick={onClose}
+                onClick={handleClose}
                 className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 group shadow-2xl"
               >
                 <ChevronLeft className="w-6 h-6 group-hover:-translate-x-1 transition-transform" />
@@ -249,7 +324,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               )}
 
               <button
-                onClick={onClose}
+                onClick={handleClose}
                 className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 shadow-2xl"
               >
                 <X className="w-6 h-6" />

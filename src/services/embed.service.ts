@@ -2,15 +2,15 @@ export const embedService = {
   getSources(tmdbId: string, type: 'movie' | 'tv', season?: string, episode?: string, imdbId?: string) {
     const sources = [];
 
-    // Primary: VidAPI
-    const vidapiBase = 'https://vaplayer.ru/embed';
-    const vidapiUrl = type === 'movie' 
-      ? `${vidapiBase}/movie/${tmdbId}`
-      : `${vidapiBase}/tv/${tmdbId}/${season}/${episode}`;
+    // Primary: Videasy Player
+    const videasyBase = 'https://player.videasy.net';
+    const videasyUrl = type === 'movie' 
+      ? `${videasyBase}/movie/${tmdbId}`
+      : `${videasyBase}/tv/${tmdbId}/${season}/${episode}`;
     
     sources.push({
-      name: 'VidAPI',
-      url: `${vidapiUrl}?primaryColor=e40914&secondaryColor=a2a2a2&iconColor=eefdec`,
+      name: 'Videasy',
+      url: `${videasyUrl}?color=E50914&overlay=true&autoplay=true`,
       priority: 1
     });
 
