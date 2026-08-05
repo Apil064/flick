@@ -29,17 +29,43 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
   const [showControls, setShowControls] = useState(true);
   const [isHoveringControls, setIsHoveringControls] = useState(false);
+  
+  const showControlsRef = useRef(true);
+  const showEpisodeListRef = useRef(showEpisodeList);
+  const isHoveringControlsRef = useRef(isHoveringControls);
   const hideTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const lastResetRef = useRef<number>(0);
+
+  useEffect(() => {
+    showEpisodeListRef.current = showEpisodeList;
+  }, [showEpisodeList]);
+
+  useEffect(() => {
+    isHoveringControlsRef.current = isHoveringControls;
+  }, [isHoveringControls]);
 
   const resetHideTimer = () => {
-    setShowControls(true);
-    if (hideTimerRef.current) {
-      clearTimeout(hideTimerRef.current);
+    const now = Date.now();
+
+    if (!showControlsRef.current) {
+      showControlsRef.current = true;
+      setShowControls(true);
     }
-    if (!showEpisodeList && !isHoveringControls) {
-      hideTimerRef.current = setTimeout(() => {
-        setShowControls(false);
-      }, 2500);
+
+    if (now - lastResetRef.current > 150 || !hideTimerRef.current) {
+      lastResetRef.current = now;
+
+      if (hideTimerRef.current) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+
+      if (!showEpisodeListRef.current && !isHoveringControlsRef.current) {
+        hideTimerRef.current = setTimeout(() => {
+          showControlsRef.current = false;
+          setShowControls(false);
+        }, 2800);
+      }
     }
   };
 
@@ -66,44 +92,43 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       window.removeEventListener('touchstart', handleActivity);
       window.removeEventListener('keydown', handleActivity);
     };
-  }, [showEpisodeList, isHoveringControls]);
+  }, []);
 
-  const toggleFullscreen = () => {
-    const elem = containerRef.current || document.documentElement;
-    const doc = document as any;
-    const el = elem as any;
+  const toggleFullscreen = async () => {
+    try {
+      const doc = document as any;
+      const elem = (containerRef.current || document.documentElement) as any;
 
-    const isFull = !!(
-      document.fullscreenElement ||
-      doc.webkitFullscreenElement ||
-      doc.mozFullScreenElement ||
-      doc.msFullscreenElement
-    );
+      const isFull = !!(
+        document.fullscreenElement ||
+        doc.webkitFullscreenElement ||
+        doc.mozFullScreenElement ||
+        doc.msFullscreenElement
+      );
 
-    if (!isFull) {
-      if (el.requestFullscreen) {
-        el.requestFullscreen().catch(() => {
-          if (iframeRef.current && (iframeRef.current as any).requestFullscreen) {
-            (iframeRef.current as any).requestFullscreen().catch(() => {});
-          }
-        });
-      } else if (el.webkitRequestFullscreen) {
-        el.webkitRequestFullscreen();
-      } else if (el.mozRequestFullScreen) {
-        el.mozRequestFullScreen();
-      } else if (el.msRequestFullscreen) {
-        el.msRequestFullscreen();
+      if (!isFull) {
+        if (elem.requestFullscreen) {
+          await elem.requestFullscreen();
+        } else if (elem.webkitRequestFullscreen) {
+          await elem.webkitRequestFullscreen();
+        } else if (elem.mozRequestFullScreen) {
+          await elem.mozRequestFullScreen();
+        } else if (elem.msRequestFullscreen) {
+          await elem.msRequestFullscreen();
+        }
+      } else {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        } else if (doc.mozCancelFullScreen) {
+          await doc.mozCancelFullScreen();
+        } else if (doc.msExitFullscreen) {
+          await doc.msExitFullscreen();
+        }
       }
-    } else {
-      if (document.exitFullscreen) {
-        document.exitFullscreen().catch(() => {});
-      } else if (doc.webkitExitFullscreen) {
-        doc.webkitExitFullscreen();
-      } else if (doc.mozCancelFullScreen) {
-        doc.mozCancelFullScreen();
-      } else if (doc.msExitFullscreen) {
-        doc.msExitFullscreen();
-      }
+    } catch (err) {
+      console.warn('Fullscreen toggle failed:', err);
     }
   };
 
@@ -112,6 +137,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       const doc = document as any;
       const isFull = !!(document.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement);
       setIsFullscreen(isFull);
+      resetHideTimer();
     };
 
     document.addEventListener('fullscreenchange', handleFullscreenChange);
