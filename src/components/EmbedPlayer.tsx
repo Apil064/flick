@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight } from 'lucide-react';
+import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useTVSeason, useSaveProgress } from '../hooks/useMovies';
 
@@ -24,6 +24,67 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [autoNext, setAutoNext] = useState(true);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const toggleFullscreen = () => {
+    const elem = containerRef.current || document.documentElement;
+    const doc = document as any;
+    const el = elem as any;
+
+    const isFull = !!(
+      document.fullscreenElement ||
+      doc.webkitFullscreenElement ||
+      doc.mozFullScreenElement ||
+      doc.msFullscreenElement
+    );
+
+    if (!isFull) {
+      if (el.requestFullscreen) {
+        el.requestFullscreen().catch(() => {
+          if (iframeRef.current && (iframeRef.current as any).requestFullscreen) {
+            (iframeRef.current as any).requestFullscreen().catch(() => {});
+          }
+        });
+      } else if (el.webkitRequestFullscreen) {
+        el.webkitRequestFullscreen();
+      } else if (el.mozRequestFullScreen) {
+        el.mozRequestFullScreen();
+      } else if (el.msRequestFullscreen) {
+        el.msRequestFullscreen();
+      }
+    } else {
+      if (document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      } else if (doc.webkitExitFullscreen) {
+        doc.webkitExitFullscreen();
+      } else if (doc.mozCancelFullScreen) {
+        doc.mozCancelFullScreen();
+      } else if (doc.msExitFullscreen) {
+        doc.msExitFullscreen();
+      }
+    }
+  };
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      const doc = document as any;
+      const isFull = !!(document.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement);
+      setIsFullscreen(isFull);
+    };
+
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    document.addEventListener('mozfullscreenchange', handleFullscreenChange);
+    document.addEventListener('MSFullscreenChange', handleFullscreenChange);
+
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('mozfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('MSFullscreenChange', handleFullscreenChange);
+    };
+  }, []);
   
   const { data: details } = useMovieDetails(type, tmdbId);
   const { data: seasonDetails } = useTVSeason(tmdbId, currentSeason);
@@ -273,6 +334,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
   return (
     <motion.div
+      ref={containerRef}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
@@ -286,9 +348,10 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             <div className="flex items-center gap-6 pointer-events-auto">
               <button
                 onClick={handleClose}
+                title="Back / Close"
                 className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 group shadow-2xl"
               >
-                <ChevronLeft className="w-6 h-6 group-hover:-translate-x-1 transition-transform" />
+                <ChevronLeft className="w-6 h-6 group-hover:-translate-x-1 transition-transform text-white" />
               </button>
               <div className="flex flex-col">
                 <h2 className="text-lg font-black tracking-tighter text-white drop-shadow-2xl truncate max-w-[180px] md:max-w-lg">
@@ -324,10 +387,15 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               )}
 
               <button
-                onClick={handleClose}
-                className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 shadow-2xl"
+                onClick={toggleFullscreen}
+                title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 shadow-2xl text-white group"
               >
-                <X className="w-6 h-6" />
+                {isFullscreen ? (
+                  <Minimize className="w-6 h-6 group-hover:scale-110 transition-transform" />
+                ) : (
+                  <Maximize className="w-6 h-6 group-hover:scale-110 transition-transform" />
+                )}
               </button>
             </div>
           </div>
@@ -337,7 +405,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             src={playerUrl}
             className="w-full h-full border-none"
             allowFullScreen
-            allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+            allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; display-capture *; clipboard-write *; clipboard-read *; screen-wake-lock *; web-share *; accelerometer *; gyroscope *"
             title="Video Player"
           />
         </>
