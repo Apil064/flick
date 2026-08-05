@@ -27,6 +27,47 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const [showControls, setShowControls] = useState(true);
+  const [isHoveringControls, setIsHoveringControls] = useState(false);
+  const hideTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  const resetHideTimer = () => {
+    setShowControls(true);
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current);
+    }
+    if (!showEpisodeList && !isHoveringControls) {
+      hideTimerRef.current = setTimeout(() => {
+        setShowControls(false);
+      }, 2500);
+    }
+  };
+
+  useEffect(() => {
+    resetHideTimer();
+    return () => {
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    };
+  }, [showEpisodeList, isHoveringControls, isFullscreen]);
+
+  useEffect(() => {
+    const handleActivity = () => {
+      resetHideTimer();
+    };
+
+    window.addEventListener('mousemove', handleActivity, { passive: true });
+    window.addEventListener('pointermove', handleActivity, { passive: true });
+    window.addEventListener('touchstart', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity, { passive: true });
+
+    return () => {
+      window.removeEventListener('mousemove', handleActivity);
+      window.removeEventListener('pointermove', handleActivity);
+      window.removeEventListener('touchstart', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+    };
+  }, [showEpisodeList, isHoveringControls]);
+
   const toggleFullscreen = () => {
     const elem = containerRef.current || document.documentElement;
     const doc = document as any;
@@ -341,10 +382,24 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       className="fixed inset-0 z-[200] bg-black flex flex-col overflow-hidden font-sans"
     >
       {/* Video Container */}
-      <div className="flex-1 relative bg-black">
+      <div 
+        className={`flex-1 relative bg-black select-none ${
+          !showControls && !showEpisodeList && !isHoveringControls ? 'cursor-none' : 'cursor-default'
+        }`}
+        onMouseMove={resetHideTimer}
+        onTouchStart={resetHideTimer}
+      >
         <>
-          {/* Top Bar */}
-          <div className="absolute top-0 left-0 right-0 z-50 h-20 px-6 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/40 to-transparent pointer-events-none">
+          {/* Top Bar Overlay */}
+          <div 
+            onMouseEnter={() => setIsHoveringControls(true)}
+            onMouseLeave={() => setIsHoveringControls(false)}
+            className={`absolute top-0 left-0 right-0 z-50 h-24 px-6 flex items-center justify-between bg-gradient-to-b from-black/95 via-black/50 to-transparent transition-all duration-300 ease-out ${
+              showControls || showEpisodeList || isHoveringControls
+                ? 'opacity-100 translate-y-0 pointer-events-auto'
+                : 'opacity-0 -translate-y-4 pointer-events-none'
+            }`}
+          >
             <div className="flex items-center gap-6 pointer-events-auto">
               <button
                 onClick={handleClose}
@@ -374,7 +429,10 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             <div className="flex items-center gap-4 pointer-events-auto">
               {type === 'tv' && (
                 <button
-                  onClick={() => setShowEpisodeList(!showEpisodeList)}
+                  onClick={() => {
+                    setShowEpisodeList(!showEpisodeList);
+                    resetHideTimer();
+                  }}
                   className={`flex items-center gap-2.5 px-6 py-2.5 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border backdrop-blur-xl shadow-2xl ${
                     showEpisodeList 
                       ? 'bg-accent-red border-accent-red text-white' 
@@ -387,7 +445,10 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               )}
 
               <button
-                onClick={toggleFullscreen}
+                onClick={() => {
+                  toggleFullscreen();
+                  resetHideTimer();
+                }}
                 title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
                 className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 shadow-2xl text-white group"
               >
