@@ -381,11 +381,11 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
   const playerUrl = selectedServer === 'server1'
     ? (type === 'movie'
-        ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
-        : `https://player.videasy.net/tv/${tmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`)
-    : (type === 'movie'
         ? `https://embedmaster.link/movie/${tmdbId}`
-        : `https://embedmaster.link/tv/${tmdbId}/${currentSeason}/${currentEpisode}`);
+        : `https://embedmaster.link/tv/${tmdbId}/${currentSeason}/${currentEpisode}`)
+    : (type === 'movie'
+        ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
+        : `https://player.videasy.net/tv/${tmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -469,7 +469,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                     setSelectedServer('server1');
                     resetHideTimer();
                   }}
-                  title="Server 1 (Videasy)"
+                  title="Server 1 (EmbedMaster)"
                   className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all ${
                     selectedServer === 'server1'
                       ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
@@ -483,7 +483,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                     setSelectedServer('server2');
                     resetHideTimer();
                   }}
-                  title="Server 2 (EmbedMaster)"
+                  title="Server 2 (Videasy)"
                   className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all ${
                     selectedServer === 'server2'
                       ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'

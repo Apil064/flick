@@ -20,31 +20,31 @@ export const embedService = {
     const e = episode ?? 1;
     const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
 
-    // Server 1: Videasy Player
-    const videasyUrl = type === 'movie'
-      ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
-      : `https://player.videasy.net/tv/${tmdbId}/${s}/${e}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`;
-
-    // Server 2: EmbedMaster Player (embedmaster.link)
+    // Server 1: EmbedMaster Player (embedmaster.link)
     const embedMasterUrl = type === 'movie'
       ? `https://embedmaster.link/movie/${tmdbId}`
       : `https://embedmaster.link/tv/${tmdbId}/${s}/${e}`;
 
+    // Server 2: Videasy Player
+    const videasyUrl = type === 'movie'
+      ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
+      : `https://player.videasy.net/tv/${tmdbId}/${s}/${e}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`;
+
     return [
       {
         id: 'server1',
-        name: 'Server 1 (Videasy)',
+        name: 'Server 1 (EmbedMaster)',
         shortName: 'Server 1',
-        provider: 'Videasy',
-        url: videasyUrl,
+        provider: 'EmbedMaster',
+        url: embedMasterUrl,
         priority: 1
       },
       {
         id: 'server2',
-        name: 'Server 2 (EmbedMaster)',
+        name: 'Server 2 (Videasy)',
         shortName: 'Server 2',
-        provider: 'EmbedMaster',
-        url: embedMasterUrl,
+        provider: 'Videasy',
+        url: videasyUrl,
         priority: 2
       }
     ];
