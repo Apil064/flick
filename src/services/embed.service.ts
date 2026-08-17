@@ -1,42 +1,54 @@
+export interface EmbedSource {
+  id: 'server1' | 'server2';
+  name: string;
+  shortName: string;
+  provider: string;
+  url: string;
+  priority: number;
+}
+
 export const embedService = {
-  getSources(tmdbId: string, type: 'movie' | 'tv', season?: string, episode?: string, imdbId?: string) {
-    const sources = [];
+  getSources(
+    tmdbId: string, 
+    type: 'movie' | 'tv', 
+    season?: string | number, 
+    episode?: string | number, 
+    _imdbId?: string,
+    startTime: number = 0
+  ): EmbedSource[] {
+    const s = season ?? 1;
+    const e = episode ?? 1;
+    const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
 
-    // Primary: Videasy Player
-    const videasyBase = 'https://player.videasy.net';
-    const videasyUrl = type === 'movie' 
-      ? `${videasyBase}/movie/${tmdbId}`
-      : `${videasyBase}/tv/${tmdbId}/${season}/${episode}`;
-    
-    sources.push({
-      name: 'Videasy',
-      url: `${videasyUrl}?color=E50914&overlay=true&autoplay=true`,
-      priority: 1
-    });
+    // Server 1: Videasy Player
+    const videasyUrl = type === 'movie'
+      ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
+      : `https://player.videasy.net/tv/${tmdbId}/${s}/${e}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`;
 
-    // Fallbacks (using IMDB ID if available, otherwise TMDB ID)
-    const id = imdbId || tmdbId;
+    // Server 2: EmbedMaster Player (embedmaster.link)
+    const embedMasterUrl = type === 'movie'
+      ? `https://embedmaster.link/movie/${tmdbId}`
+      : `https://embedmaster.link/tv/${tmdbId}/${s}/${e}`;
 
-    sources.push({
-      name: 'VidSrc To',
-      url: type === 'movie' 
-        ? `https://vidsrc.to/embed/movie/${id}`
-        : `https://vidsrc.to/embed/tv/${id}/${season}/${episode}`,
-      priority: 2
-    });
-
-    sources.push({
-      name: '2Embed',
-      url: `https://www.2embed.cc/embed/${id}`,
-      priority: 3
-    });
-
-    sources.push({
-      name: 'MultiEmbed',
-      url: `https://multiembed.mov/?video_id=${id}`,
-      priority: 4
-    });
-
-    return sources;
+    return [
+      {
+        id: 'server1',
+        name: 'Server 1 (Videasy)',
+        shortName: 'Server 1',
+        provider: 'Videasy',
+        url: videasyUrl,
+        priority: 1
+      },
+      {
+        id: 'server2',
+        name: 'Server 2 (EmbedMaster)',
+        shortName: 'Server 2',
+        provider: 'EmbedMaster',
+        url: embedMasterUrl,
+        priority: 2
+      }
+    ];
   }
 };
+
+

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize } from 'lucide-react';
+import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useTVSeason, useSaveProgress } from '../hooks/useMovies';
 
@@ -20,6 +20,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 }) => {
   const [currentSeason, setCurrentSeason] = useState(season);
   const [currentEpisode, setCurrentEpisode] = useState(episode);
+  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>('server1');
   const [showEpisodeList, setShowEpisodeList] = useState(false);
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [autoNext, setAutoNext] = useState(true);
@@ -378,9 +379,13 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   }, [tmdbId, type, currentSeason, currentEpisode, title, posterPath, backdropPath, details]);
 
   const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
-  const playerUrl = type === 'movie'
-    ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
-    : `https://player.videasy.net/tv/${tmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`;
+  const playerUrl = selectedServer === 'server1'
+    ? (type === 'movie'
+        ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
+        : `https://player.videasy.net/tv/${tmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`)
+    : (type === 'movie'
+        ? `https://embedmaster.link/movie/${tmdbId}`
+        : `https://embedmaster.link/tv/${tmdbId}/${currentSeason}/${currentEpisode}`);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -452,21 +457,57 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-4 pointer-events-auto">
+            <div className="flex items-center gap-3 pointer-events-auto">
+              {/* Server Switcher */}
+              <div className="flex items-center bg-black/40 backdrop-blur-xl border border-white/10 rounded-full p-1 shadow-2xl">
+                <div className="hidden sm:flex items-center gap-1.5 px-2.5 text-white/50">
+                  <Server className="w-3 h-3 text-accent-red" />
+                  <span className="text-[9px] font-black uppercase tracking-widest">Server</span>
+                </div>
+                <button
+                  onClick={() => {
+                    setSelectedServer('server1');
+                    resetHideTimer();
+                  }}
+                  title="Server 1 (Videasy)"
+                  className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all ${
+                    selectedServer === 'server1'
+                      ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
+                      : 'text-white/60 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  Server 1
+                </button>
+                <button
+                  onClick={() => {
+                    setSelectedServer('server2');
+                    resetHideTimer();
+                  }}
+                  title="Server 2 (EmbedMaster)"
+                  className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all ${
+                    selectedServer === 'server2'
+                      ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
+                      : 'text-white/60 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  Server 2
+                </button>
+              </div>
+
               {type === 'tv' && (
                 <button
                   onClick={() => {
                     setShowEpisodeList(!showEpisodeList);
                     resetHideTimer();
                   }}
-                  className={`flex items-center gap-2.5 px-6 py-2.5 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border backdrop-blur-xl shadow-2xl ${
+                  className={`flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border backdrop-blur-xl shadow-2xl ${
                     showEpisodeList 
                       ? 'bg-accent-red border-accent-red text-white' 
                       : 'bg-black/40 border-white/10 text-white hover:bg-white/10'
                   }`}
                 >
                   <List className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">Browse Episodes</span>
+                  <span className="hidden md:inline">Episodes</span>
                 </button>
               )}
 
@@ -488,6 +529,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           </div>
 
           <iframe
+            key={`${selectedServer}-${type}-${tmdbId}-${currentSeason}-${currentEpisode}`}
             ref={iframeRef}
             src={playerUrl}
             className="w-full h-full border-none"
