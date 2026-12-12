@@ -1,4 +1,4 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@clerk/clerk-react';
 import { API } from '../lib/api';
 
@@ -104,11 +104,58 @@ export const useSimilar = (type: 'movie' | 'tv', id: string) => useQuery({
   enabled: !!id && id.length > 0,
 });
 
+export const useRelated = (type: 'movie' | 'tv', id: string) => useQuery({
+  queryKey: ['related', type, id],
+  queryFn: () => API.get(`${type === 'movie' ? 'movies' : 'tv'}/${id}/related`).then(r => r.data),
+  enabled: !!id && id.length > 0,
+});
+
 export const useRecommendations = (type: 'movie' | 'tv', id: string) => useQuery({
   queryKey: ['recommendations', type, id],
   queryFn: () => API.get(`${type === 'movie' ? 'movies' : 'tv'}/${id}/recommendations`).then(r => r.data),
   enabled: !!id && id.length > 0,
 });
+
+export interface BrowseParams {
+  type?: 'movie' | 'tv';
+  genre?: string;
+  id?: string;
+}
+
+export interface BrowseResponse {
+  results: any[];
+  page: number;
+  total_pages: number;
+}
+
+export const useBrowseInfinite = (category: string, params: BrowseParams) => {
+  const mediaType = params.type === 'tv' ? 'tv' : 'movie';
+  return useInfiniteQuery<BrowseResponse>({
+    queryKey: ['browse', category, mediaType, params.genre || '', params.id || ''],
+    queryFn: async ({ pageParam = 1 }) => {
+      const response = await API.get(`browse/${category}`, {
+        params: {
+          type: mediaType,
+          page: pageParam,
+          ...(params.genre ? { genre: params.genre } : {}),
+          ...(params.id ? { id: params.id } : {}),
+        },
+      });
+      return response.data;
+    },
+    initialPageParam: 1,
+    getNextPageParam: (lastPage) => {
+      if (lastPage && lastPage.page < lastPage.total_pages) {
+        return lastPage.page + 1;
+      }
+      return undefined;
+    },
+    enabled:
+      Boolean(category) &&
+      (category !== 'related' || Boolean(params.id)) &&
+      (category !== 'genre' || Boolean(params.genre)),
+  });
+};
 
 export const useMovieSearch = (query: string) => useQuery({
   queryKey: ['search', query],
@@ -253,10 +300,15 @@ export const useClearHistory = () => {
 export const useSaveProgress = () => {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (data: any) => API.post('user/progress', data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['continue-watching'] });
-      queryClient.invalidateQueries({ queryKey: ['watch-history'] });
+    mutationFn: (vars: any) => {
+      const { invalidate: _invalidate, ...payload } = vars || {};
+      return API.post('user/progress', payload);
+    },
+    onSuccess: (_data, vars: any) => {
+      if (vars?.invalidate) {
+        queryClient.invalidateQueries({ queryKey: ['continue-watching'] });
+        queryClient.invalidateQueries({ queryKey: ['watch-history'] });
+      }
     },
   });
 };

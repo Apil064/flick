@@ -126,6 +126,15 @@ router.get('/:id/similar', async (req, res) => {
   }
 });
 
+router.get('/:id/related', async (req, res) => {
+  try {
+    const data = await tmdbService.getRelated('movie', req.params.id);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch related movies' });
+  }
+});
+
 router.get('/:id/recommendations', async (req, res) => {
   try {
     const data = await tmdbService.getRecommendations('movie', req.params.id);

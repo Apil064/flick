@@ -100,7 +100,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const useRoomDefaults = Boolean(room && (!tmdbId || room.state.tmdbId === tmdbId));
   const [currentSeason, setCurrentSeason] = useState(useRoomDefaults ? (room?.state.season || season) : season);
   const [currentEpisode, setCurrentEpisode] = useState(useRoomDefaults ? (room?.state.episode || episode) : episode);
-  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>(room ? 'server2' : 'server1');
+  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>('server2');
   const [showEpisodeList, setShowEpisodeList] = useState(false);
   const [showWatchParty, setShowWatchParty] = useState(initialShowWatchParty);
   const [episodeSearch, setEpisodeSearch] = useState('');
@@ -342,7 +342,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     room ? `${room.state.tmdbId}-${room.state.type}-${room.state.season}-${room.state.episode}` : null
   );
 
-  // Switch to VidCore (server2) when entering a Watch Party room, and back to EmbedMaster (server1) on leave
+  // Ensure VidCore (server2) is active when entering a Watch Party room and remains default on leave
   useEffect(() => {
     const isInRoomNow = Boolean(room);
     if (isInRoomNow && !wasInRoomRef.current && room) {
@@ -371,7 +371,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       }
       setSelectedServer('server2');
     } else if (!isInRoomNow && wasInRoomRef.current) {
-      setSelectedServer('server1');
+      setSelectedServer('server2');
       setSyncStartTime(null);
       setHasJoinedPlayback(true);
       setIsMemberDiverged(false);
@@ -720,66 +720,118 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     return () => clearInterval(interval);
   }, [isNonHostMember, autoNext, activeType, details, seasonDetails, currentEpisode, currentSeason]);
 
+  const saveProgressRef = useRef(saveProgress);
+  saveProgressRef.current = saveProgress;
+
+  const progressContextRef = useRef({
+    activeTmdbId,
+    activeType,
+    currentSeason,
+    currentEpisode,
+    activeTitle,
+    activePosterPath,
+    activeBackdropPath,
+    details,
+  });
+  progressContextRef.current = {
+    activeTmdbId,
+    activeType,
+    currentSeason,
+    currentEpisode,
+    activeTitle,
+    activePosterPath,
+    activeBackdropPath,
+    details,
+  };
+
+  const lastSavedProgressRef = useRef<{ key: string; progress: number } | null>(null);
+
   useEffect(() => {
     const buildProgressData = () => {
-      const duration = durationRef.current || (activeType === 'movie' 
-        ? (details?.runtime || 120) * 60 
-        : (details?.episode_run_time?.[0] || 45) * 60);
+      const ctx = progressContextRef.current;
+      const duration = durationRef.current || (ctx.activeType === 'movie'
+        ? (ctx.details?.runtime || 120) * 60
+        : (ctx.details?.episode_run_time?.[0] || 45) * 60);
+
+      const s = ctx.activeType === 'tv' ? ctx.currentSeason : 0;
+      const e = ctx.activeType === 'tv' ? ctx.currentEpisode : 0;
 
       return {
-        tmdb_id: activeTmdbId,
-        media_type: activeType,
-        title: activeTitle,
-        poster_path: getCleanPath(activePosterPath || details?.poster_url),
-        backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
-        season: activeType === 'tv' ? currentSeason : 0,
-        episode: activeType === 'tv' ? currentEpisode : 0,
+        tmdb_id: ctx.activeTmdbId,
+        media_type: ctx.activeType,
+        title: ctx.activeTitle,
+        poster_path: getCleanPath(ctx.activePosterPath || ctx.details?.poster_url),
+        backdrop_path: getCleanPath(ctx.activeBackdropPath || ctx.details?.backdrop_url),
+        season: s,
+        episode: e,
         progress_seconds: Math.floor(progressRef.current),
-        duration_seconds: Math.floor(duration)
+        duration_seconds: Math.floor(duration),
       };
     };
 
-    const saveInterval = setInterval(() => {
-      saveProgress(buildProgressData());
-    }, 15000);
+    const getMediaKey = (data: ReturnType<typeof buildProgressData>) =>
+      `${data.tmdb_id}:${data.media_type}:${data.season}:${data.episode}`;
 
-    const handleUnload = () => {
+    const savePeriodic = () => {
       const data = buildProgressData();
+      const key = getMediaKey(data);
+      const last = lastSavedProgressRef.current;
+      if (last && last.key === key && last.progress === data.progress_seconds) {
+        return;
+      }
+      lastSavedProgressRef.current = { key, progress: data.progress_seconds };
+      saveProgressRef.current({ ...data, invalidate: false });
+    };
+
+    const saveInterval = setInterval(savePeriodic, 30000);
+
+    const handleBeaconUnload = () => {
+      const data = buildProgressData();
+      const key = getMediaKey(data);
+      const last = lastSavedProgressRef.current;
+      if (last && last.key === key && last.progress === data.progress_seconds) {
+        return;
+      }
+      lastSavedProgressRef.current = { key, progress: data.progress_seconds };
       const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
-      
       try {
         if (navigator.sendBeacon) {
           navigator.sendBeacon('/api/user/progress', blob);
         } else {
-          saveProgress(data);
+          saveProgressRef.current({ ...data, invalidate: false });
         }
-      } catch (e) {
-        saveProgress(data);
+      } catch {
+        saveProgressRef.current({ ...data, invalidate: false });
       }
     };
 
     // Immediate save after mount so it appears in Continue Watching right away
-    const initialSaveTimeout = setTimeout(() => {
-      saveProgress(buildProgressData());
-    }, 2000);
+    const initialSaveTimeout = setTimeout(savePeriodic, 2000);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        handleUnload();
+        handleBeaconUnload();
       }
     };
 
-    window.addEventListener('beforeunload', handleUnload);
-    window.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('beforeunload', handleBeaconUnload);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       clearInterval(saveInterval);
       clearTimeout(initialSaveTimeout);
-      window.removeEventListener('beforeunload', handleUnload);
-      window.removeEventListener('visibilitychange', handleVisibilityChange);
-      handleUnload();
+      window.removeEventListener('beforeunload', handleBeaconUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+
+      // Run close save once on player unmount, invalidating continue-watching
+      const data = buildProgressData();
+      lastSavedProgressRef.current = {
+        key: getMediaKey(data),
+        progress: data.progress_seconds,
+      };
+      saveProgressRef.current({ ...data, invalidate: true });
     };
-  }, [activeTmdbId, activeType, currentSeason, currentEpisode, activeTitle, activePosterPath, activeBackdropPath, details]);
+  }, []);
 
   const effectiveStartTime = syncStartTime !== null ? syncStartTime : startTime;
   const startAtParam = effectiveStartTime > 0 ? `&startAt=${Math.floor(effectiveStartTime)}` : '';
@@ -885,7 +937,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                   title={
                     room
                       ? 'Watch Party uses the VidCore player so playback stays in sync.'
-                      : 'Server 1 (EmbedMaster)'
+                      : 'Server 1 (EmbedMaster - Fallback)'
                   }
                   className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all whitespace-nowrap ${
                     selectedServer === 'server1'

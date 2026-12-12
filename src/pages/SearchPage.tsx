@@ -220,6 +220,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
       <AnimatePresence>
         {selectedItem && (
           <MovieDetail
+            key={selectedItem.id}
             item={selectedItem}
             type={detailType}
             onClose={() => setSelectedItem(null)}

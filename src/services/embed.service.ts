@@ -34,19 +34,19 @@ export const embedService = {
 
     return [
       {
-        id: 'server1',
-        name: 'Server 1 (EmbedMaster)',
-        shortName: 'Server 1',
-        provider: 'EmbedMaster',
-        url: embedMasterUrl,
-        priority: 1
-      },
-      {
         id: 'server2',
         name: 'Server 2 (VidCore)',
         shortName: 'Server 2',
         provider: 'VidCore',
         url: vidcoreUrl,
+        priority: 1
+      },
+      {
+        id: 'server1',
+        name: 'Server 1 (EmbedMaster)',
+        shortName: 'Server 1',
+        provider: 'EmbedMaster',
+        url: embedMasterUrl,
         priority: 2
       }
     ];

@@ -11,6 +11,7 @@ import { Watchlist } from './pages/Watchlist';
 import { WatchHistory } from './pages/WatchHistory';
 import { Profile } from './pages/Profile';
 import { RoomPage } from './pages/RoomPage';
+import { BrowsePage } from './pages/BrowsePage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { WatchPartyProvider } from './context/WatchPartyContext';
 import { WatchPartyModal } from './components/WatchPartyModal';
@@ -19,7 +20,8 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       refetchOnWindowFocus: false,
-      retry: 2,
+      retry: (failureCount, error: any) => error?.response?.status !== 429 && failureCount < 3,
+      retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
       staleTime: 5 * 60 * 1000,
       gcTime: 10 * 60 * 1000,
       throwOnError: false,
@@ -57,6 +59,7 @@ function App() {
                 <Route path="/history" element={<WatchHistory />} />
                 <Route path="/profile" element={<Profile />} />
                 <Route path="/room/:roomId" element={<RoomPage />} />
+                <Route path="/browse/:category" element={<BrowsePage />} />
               </Routes>
             </main>
             <WatchPartyModal />

@@ -1,8 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { useUser } from '@clerk/clerk-react';
 import { motion } from 'motion/react';
-import { User, Mail, Shield, Camera, Save, ArrowLeft, Loader2 } from 'lucide-react';
+import { User, Mail, Shield, Camera, Save, ArrowLeft, Loader2, Trash2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 
 export const Profile: React.FC = () => {
   const { user, isLoaded } = useUser();
@@ -10,7 +13,9 @@ export const Profile: React.FC = () => {
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [isUpdating, setIsUpdating] = useState(false);
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
     if (user) {
@@ -60,6 +65,53 @@ export const Profile: React.FC = () => {
     }
   };
 
+  const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setMessage({ type: 'error', text: 'Please select a PNG, JPEG, or WebP image file.' });
+      return;
+    }
+
+    if (file.size > MAX_PHOTO_BYTES) {
+      setMessage({ type: 'error', text: 'Image must be 10 MB or smaller.' });
+      return;
+    }
+
+    setIsUploadingPhoto(true);
+    setMessage(null);
+
+    try {
+      await user.setProfileImage({ file });
+      await user.reload();
+      setMessage({ type: 'success', text: 'Profile photo updated!' });
+    } catch (error) {
+      console.error('Photo upload error:', error);
+      setMessage({ type: 'error', text: 'Failed to update profile photo. Please try again.' });
+    } finally {
+      setIsUploadingPhoto(false);
+    }
+  };
+
+  const handleRemovePhoto = async () => {
+    if (!user.hasImage || isUploadingPhoto) return;
+    setIsUploadingPhoto(true);
+    setMessage(null);
+
+    try {
+      await user.setProfileImage({ file: null });
+      await user.reload();
+      setMessage({ type: 'success', text: 'Profile photo removed.' });
+    } catch (error) {
+      console.error('Photo remove error:', error);
+      setMessage({ type: 'error', text: 'Failed to remove profile photo. Please try again.' });
+    } finally {
+      setIsUploadingPhoto(false);
+    }
+  };
+
   return (
     <div className="min-h-screen pt-32 pb-20 px-6 md:px-16 overflow-hidden relative">
         {/* Background Accents */}
@@ -83,16 +135,48 @@ export const Profile: React.FC = () => {
             animate={{ opacity: 1, x: 0 }}
             className="space-y-8"
           >
-            <div className="relative group mx-auto md:mx-0 w-48 h-48">
-              <div className="absolute inset-0 bg-accent-red/20 blur-3xl opacity-0 group-hover:opacity-100 transition-opacity rounded-full" />
-              <img 
-                src={user.imageUrl} 
-                alt={user.fullName || ''} 
-                className="w-full h-full rounded-3xl object-cover border-4 border-white/5 group-hover:border-accent-red transition-all duration-500 shadow-2xl relative z-10" 
-              />
-              <button className="absolute bottom-2 right-2 p-3 bg-accent-red text-white rounded-2xl shadow-xl z-20 hover:scale-110 transition-transform md:opacity-0 md:group-hover:opacity-100">
-                <Camera className="w-5 h-5" />
-              </button>
+            <div className="flex flex-col items-center md:items-start gap-3">
+              <div className="relative group mx-auto md:mx-0 w-48 h-48">
+                <div className="absolute inset-0 bg-accent-red/20 blur-3xl opacity-0 group-hover:opacity-100 transition-opacity rounded-full" />
+                <img 
+                  src={user.imageUrl} 
+                  alt={user.fullName || ''} 
+                  className="w-full h-full rounded-3xl object-cover border-4 border-white/5 group-hover:border-accent-red transition-all duration-500 shadow-2xl relative z-10" 
+                />
+                {isUploadingPhoto && (
+                  <div className="absolute inset-0 z-30 rounded-3xl bg-black/65 backdrop-blur-sm flex items-center justify-center">
+                    <Loader2 className="w-8 h-8 animate-spin text-white" />
+                  </div>
+                )}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handlePhotoChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isUploadingPhoto}
+                  aria-label="Change profile photo"
+                  className="absolute bottom-2 right-2 p-3 bg-accent-red text-white rounded-2xl shadow-xl z-20 hover:scale-110 disabled:opacity-60 transition-transform opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <Camera className="w-5 h-5" />
+                </button>
+              </div>
+
+              {user.hasImage && (
+                <button
+                  type="button"
+                  onClick={handleRemovePhoto}
+                  disabled={isUploadingPhoto}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-text-secondary hover:text-accent-red disabled:opacity-50 transition-colors ml-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Remove photo</span>
+                </button>
+              )}
             </div>
 
             <div className="space-y-6 pt-4">

@@ -1,10 +1,19 @@
-import React, { useState } from 'react';
-import { X, Play, Plus, Star, Clock, Calendar, ChevronRight, Check, Users, RotateCcw } from 'lucide-react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { Link } from 'react-router-dom';
+import { X, Play, Plus, Star, Clock, Calendar, ChevronLeft, ChevronRight, Check, Users, RotateCcw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { useMovieDetails, useMovieCredits, useSimilar, useAddToWatchlist, useRemoveFromWatchlist, useWatchlist, useTVSeason, useWatchHistory } from '../hooks/useMovies';
+import { useMovieDetails, useMovieCredits, useRelated, useAddToWatchlist, useRemoveFromWatchlist, useWatchlist, useTVSeason, useWatchHistory } from '../hooks/useMovies';
 import { EmbedPlayer } from '../components/EmbedPlayer';
 import { useUser } from '@clerk/clerk-react';
 import { useWatchParty } from '../context/WatchPartyContext';
+
+function getInitials(name?: string): string {
+  if (!name) return '?';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
 
 interface MovieDetailProps {
   item: any;
@@ -27,17 +36,113 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
     backdropPath: item?.backdrop_path || item?.backdrop_url?.replace('https://image.tmdb.org/t/p/original', '').replace('https://image.tmdb.org/t/p/w500', '').replace('https://image.tmdb.org/t/p/w780', '')
   });
   const [activeSeason, setActiveSeason] = useState(item?.season || 1);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
+  const castScrollRef = useRef<HTMLDivElement>(null);
+  const [canScrollCastLeft, setCanScrollCastLeft] = useState(false);
+  const [canScrollCastRight, setCanScrollCastRight] = useState(false);
+  const [isDraggingCast, setIsDraggingCast] = useState(false);
+  const castDragStateRef = useRef({ startX: 0, scrollLeft: 0 });
+  const [failedCastImages, setFailedCastImages] = useState<Record<string, boolean>>({});
 
   // ALL hooks must be called unconditionally before any early return
   const itemId = item?.id?.toString() ?? '';
   const { data: details, isLoading } = useMovieDetails(type, itemId);
   const { data: credits } = useMovieCredits(type, itemId);
-  const { data: similar } = useSimilar(type, itemId);
+  const { data: related } = useRelated(type, itemId);
   const { data: seasonDetails } = useTVSeason(itemId, activeSeason);
   const { data: watchlist } = useWatchlist();
   const { data: watchHistory } = useWatchHistory();
   const { mutate: addToWatchlist } = useAddToWatchlist();
   const { mutate: removeFromWatchlist } = useRemoveFromWatchlist();
+
+  const checkCastScroll = useCallback(() => {
+    const el = castScrollRef.current;
+    if (!el) return;
+    setCanScrollCastLeft(el.scrollLeft > 2);
+    setCanScrollCastRight(el.scrollLeft < el.scrollWidth - el.clientWidth - 2);
+  }, []);
+
+  // Scroll modal back to top when title changes
+  useEffect(() => {
+    contentScrollRef.current?.scrollTo({ top: 0 });
+    if (castScrollRef.current) {
+      castScrollRef.current.scrollLeft = 0;
+    }
+    setFailedCastImages({});
+    checkCastScroll();
+  }, [itemId, checkCastScroll]);
+
+  // Update arrow button visibility on resize or cast data load
+  useEffect(() => {
+    checkCastScroll();
+    window.addEventListener('resize', checkCastScroll);
+    return () => window.removeEventListener('resize', checkCastScroll);
+  }, [credits?.cast, checkCastScroll]);
+
+  // Native non-passive wheel handler so wheel scrolls cast row sideways without scrolling page/modal
+  useEffect(() => {
+    const el = castScrollRef.current;
+    if (!el) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta === 0) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      el.scrollLeft += delta;
+      checkCastScroll();
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [credits?.cast, checkCastScroll]);
+
+  // Click-and-drag scrolling handlers (window listeners prevent sticking when cursor exits row)
+  useEffect(() => {
+    if (!isDraggingCast) return;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const el = castScrollRef.current;
+      if (!el) return;
+      e.preventDefault();
+      const dx = e.pageX - castDragStateRef.current.startX;
+      el.scrollLeft = castDragStateRef.current.scrollLeft - dx * 1.5;
+      checkCastScroll();
+    };
+
+    const handleMouseUp = () => {
+      setIsDraggingCast(false);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isDraggingCast, checkCastScroll]);
+
+  const handleCastMouseDown = (e: React.MouseEvent) => {
+    const el = castScrollRef.current;
+    if (!el || e.button !== 0) return;
+    castDragStateRef.current = {
+      startX: e.pageX,
+      scrollLeft: el.scrollLeft,
+    };
+    setIsDraggingCast(true);
+  };
+
+  const scrollCast = (direction: 'left' | 'right') => {
+    const el = castScrollRef.current;
+    if (!el) return;
+    const distance = Math.max(240, el.clientWidth * 0.75);
+    el.scrollBy({
+      left: direction === 'left' ? -distance : distance,
+      behavior: 'smooth',
+    });
+  };
 
   // Early return AFTER all hooks
   if (!item) return null;
@@ -164,7 +269,7 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
           </div>
 
           {/* Right Side: Content */}
-          <div className="flex-1 overflow-y-auto p-8 md:p-12 space-y-8 no-scrollbar">
+          <div ref={contentScrollRef} className="flex-1 overflow-y-auto p-8 md:p-12 space-y-8 no-scrollbar">
             {/* Backdrop for mobile */}
             <div className="md:hidden absolute top-0 left-0 right-0 h-64 -z-10">
               <img
@@ -337,39 +442,89 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
             </div>
 
             {/* Cast */}
-            {credits?.cast && (
+            {credits?.cast && credits.cast.length > 0 && (
               <div className="space-y-4">
                 <h3 className="text-lg font-bold uppercase tracking-widest text-text-secondary">Top Cast</h3>
-                <div className="flex gap-6 overflow-x-auto pb-4 scrollbar-hide">
-                  {credits.cast.slice(0, 10).map((person: any) => (
-                    <div key={person.id} className="flex-shrink-0 w-24 text-center space-y-2">
-                      <div className="w-24 h-24 rounded-full overflow-hidden border-2 border-white/5">
-                        <img
-                          src={person.profile_path ? `https://image.tmdb.org/t/p/w185${person.profile_path}` : 'https://via.placeholder.com/185x185?text=No+Image'}
-                          alt={person.name}
-                          className="w-full h-full object-cover"
-                          referrerPolicy="no-referrer"
-                        />
-                      </div>
-                      <p className="text-xs font-bold truncate">{person.name}</p>
-                      <p className="text-[10px] text-text-muted truncate">{person.character}</p>
-                    </div>
-                  ))}
+                <div className="relative group/cast">
+                  {canScrollCastLeft && (
+                    <button
+                      type="button"
+                      onClick={() => scrollCast('left')}
+                      aria-label="Scroll cast left"
+                      className="absolute left-0 top-12 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/80 hover:bg-accent-red border border-white/15 backdrop-blur-md flex items-center justify-center text-white shadow-xl transition-all duration-200 opacity-100 md:opacity-0 md:group-hover/cast:opacity-100 focus-visible:opacity-100"
+                    >
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
+                  )}
+
+                  <div
+                    ref={castScrollRef}
+                    onScroll={checkCastScroll}
+                    onMouseDown={handleCastMouseDown}
+                    className={`flex gap-6 overflow-x-auto pb-4 scrollbar-hide select-none ${
+                      isDraggingCast ? 'cursor-grabbing' : 'cursor-grab'
+                    }`}
+                  >
+                    {credits.cast.slice(0, 20).map((person: any) => {
+                      const personKey = String(person.credit_id || person.id || person.name);
+                      const showInitials = !person.profile_path || failedCastImages[personKey];
+
+                      return (
+                        <div key={personKey} className="flex-shrink-0 w-24 text-center space-y-2">
+                          <div className="w-24 h-24 rounded-full overflow-hidden border-2 border-white/10 bg-zinc-900">
+                            {showInitials ? (
+                              <div className="w-full h-full bg-gradient-to-br from-zinc-800 via-zinc-900 to-black flex items-center justify-center text-xl font-black tracking-tight text-white/80">
+                                {getInitials(person.name)}
+                              </div>
+                            ) : (
+                              <img
+                                src={`https://image.tmdb.org/t/p/w185${person.profile_path}`}
+                                alt={person.name}
+                                draggable={false}
+                                onError={() =>
+                                  setFailedCastImages((prev) => ({ ...prev, [personKey]: true }))
+                                }
+                                className="w-full h-full object-cover pointer-events-none"
+                                referrerPolicy="no-referrer"
+                              />
+                            )}
+                          </div>
+                          <p className="text-xs font-bold truncate">{person.name}</p>
+                          <p className="text-[10px] text-text-muted truncate">{person.character}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {canScrollCastRight && (
+                    <button
+                      type="button"
+                      onClick={() => scrollCast('right')}
+                      aria-label="Scroll cast right"
+                      className="absolute right-0 top-12 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/80 hover:bg-accent-red border border-white/15 backdrop-blur-md flex items-center justify-center text-white shadow-xl transition-all duration-200 opacity-100 md:opacity-0 md:group-hover/cast:opacity-100 focus-visible:opacity-100"
+                    >
+                      <ChevronRight className="w-5 h-5" />
+                    </button>
+                  )}
                 </div>
               </div>
             )}
 
-            {/* Similar */}
-            {similar && similar.length > 0 && (
+            {/* Related ("More Like This") */}
+            {related && related.length > 0 && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-lg font-bold uppercase tracking-widest text-text-secondary">More Like This</h3>
-                  <button className="text-xs font-bold text-accent-red flex items-center gap-1">
+                  <Link
+                    to={`/browse/related?type=${type}&id=${itemId}`}
+                    onClick={onClose}
+                    className="text-xs font-bold text-accent-red hover:text-white transition-colors flex items-center gap-1"
+                  >
                     View All <ChevronRight className="w-4 h-4" />
-                  </button>
+                  </Link>
                 </div>
                 <div className="flex gap-4 overflow-x-auto pb-4 scrollbar-hide">
-                  {similar.slice(0, 10).map((s: any) => (
+                  {related.slice(0, 12).map((s: any) => (
                     <div
                       key={s.id}
                       onClick={() => {

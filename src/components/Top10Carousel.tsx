@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { MovieCard } from './MovieCard';
 
@@ -7,9 +8,10 @@ interface Top10CarouselProps {
   items: any[];
   type: 'movie' | 'tv';
   onItemClick: (item: any) => void;
+  viewAllPath?: string;
 }
 
-export const Top10Carousel: React.FC<Top10CarouselProps> = ({ title, items, type, onItemClick }) => {
+export const Top10Carousel: React.FC<Top10CarouselProps> = ({ title, items, type, onItemClick, viewAllPath }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showLeft, setShowLeft] = useState(false);
   const [showRight, setShowRight] = useState(true);
@@ -75,11 +77,19 @@ export const Top10Carousel: React.FC<Top10CarouselProps> = ({ title, items, type
 
   return (
     <div className="relative group/carousel py-16 px-6 md:px-16 overflow-hidden bg-black/20">
-      <div className="flex items-center gap-4 mb-12">
+      <div className="flex items-center justify-between gap-4 mb-12">
         <h2 className="text-4xl md:text-7xl font-black tracking-tighter uppercase italic text-white flex items-baseline gap-4">
           <span className="text-transparent" style={{ WebkitTextStroke: '2px #E50914' }}>TOP 10</span>
           <span className="text-sm md:text-xl tracking-[0.3em] font-bold text-white/90 not-italic">CONTENT TODAY</span>
         </h2>
+        {viewAllPath && (
+          <Link
+            to={viewAllPath}
+            className="text-xs font-black uppercase tracking-widest text-accent-red hover:text-white transition-colors shrink-0"
+          >
+            See All
+          </Link>
+        )}
       </div>
 
       <div className="relative">

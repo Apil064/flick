@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { MovieCard } from './MovieCard';
 
@@ -8,9 +9,10 @@ interface CarouselProps {
   type: 'movie' | 'tv';
   onItemClick: (item: any) => void;
   limit?: number;
+  viewAllPath?: string;
 }
 
-export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemClick, limit }) => {
+export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemClick, limit, viewAllPath }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showLeft, setShowLeft] = useState(false);
   const [showRight, setShowRight] = useState(true);
@@ -125,7 +127,14 @@ export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemCl
     >
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl md:text-3xl font-black tracking-tighter uppercase italic text-white/90">{title}</h2>
-        <button className="text-xs font-black uppercase tracking-widest text-accent-red hover:text-white transition-colors">See All</button>
+        {viewAllPath && (
+          <Link
+            to={viewAllPath}
+            className="text-xs font-black uppercase tracking-widest text-accent-red hover:text-white transition-colors"
+          >
+            See All
+          </Link>
+        )}
       </div>
 
       <div className="relative">

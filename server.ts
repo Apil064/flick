@@ -49,10 +49,16 @@ async function startServer() {
       appOrigin = null;
     }
   }
+  const sharedAppOrigin =
+    appOrigin && appOrigin.includes("://ais-dev-")
+      ? appOrigin.replace("://ais-dev-", "://ais-pre-")
+      : null;
+
   const allowedOrigins = Array.from(
     new Set(
       [
         appOrigin,
+        sharedAppOrigin,
         "http://localhost:3000",
         "http://127.0.0.1:3000",
       ].filter((v): v is string => Boolean(v))
@@ -498,9 +504,17 @@ async function startServer() {
   // Security & Middleware
   app.use(helmet({
     contentSecurityPolicy: false, // Disable for development to allow Vite & Embeds
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: false,
+    frameguard: false,
   }));
   app.use(cors({
-    origin: allowedOrigins,
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   }));
   app.use(express.json());
@@ -510,16 +524,22 @@ async function startServer() {
     res.json({ status: "ok", timestamp: new Date().toISOString() });
   });
 
-  // Clerk Auth Middleware
+  // Clerk Auth Middleware (API routes only)
   const { authMiddleware } = await import("./src/middleware/auth.middleware");
-  app.use(authMiddleware);
+  app.use("/api", authMiddleware);
 
-  // Rate Limiting
+  // Rate Limiting (user & search routes only)
   const limiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 100, // limit each IP to 100 requests per windowMs
+    max: 300, // limit each IP to 300 requests per windowMs
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({ error: 'rate_limited' });
+    },
   });
-  app.use("/api/", limiter);
+  app.use("/api/user", limiter);
+  app.use("/api/search", limiter);
 
   // API Routes
   app.use("/api/movies", movieRoutes);
@@ -536,6 +556,50 @@ async function startServer() {
       res.json(data);
     } catch (error) {
       res.status(500).json({ error: "Failed to search" });
+    }
+  });
+
+  // Browse endpoint for "See All" / "View All" pages
+  app.get("/api/browse/:category", async (req, res) => {
+    try {
+      const category = String(req.params.category || "").toLowerCase();
+      const allowedCategories = new Set([
+        "trending",
+        "popular",
+        "top-rated",
+        "now-playing",
+        "on-air",
+        "genre",
+        "related",
+      ]);
+
+      if (!allowedCategories.has(category)) {
+        return res.status(400).json({ error: "Invalid browse category" });
+      }
+
+      const rawType = String(req.query.type || "movie").toLowerCase();
+      const mediaType: "movie" | "tv" = rawType === "tv" ? "tv" : "movie";
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const genre = typeof req.query.genre === "string" ? req.query.genre.trim() : undefined;
+      const id = typeof req.query.id === "string" ? req.query.id.trim() : undefined;
+
+      if (category === "genre" && !genre) {
+        return res.status(400).json({ error: "genre query parameter is required" });
+      }
+      if (category === "related" && !id) {
+        return res.status(400).json({ error: "id query parameter is required" });
+      }
+
+      const { tmdbService } = await import("./src/services/tmdb.service");
+      const data = await tmdbService.browse(category, {
+        type: mediaType,
+        page,
+        genre,
+        id,
+      });
+      res.json(data);
+    } catch (error) {
+      res.status(500).json({ error: "Failed to browse content" });
     }
   });
 
@@ -600,14 +664,18 @@ async function startServer() {
     });
   }
 
-  const { ensureDatabaseTables } = await import("./src/lib/db");
-  await ensureDatabaseTables();
-
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`🚀 Server running on http://localhost:${PORT}`);
     console.log(`📡 API endpoints available at http://localhost:${PORT}/api`);
     console.log(`🎉 Socket.IO Watch Party server attached on port ${PORT}`);
   });
+
+  // Initialize DB tables in background so port 3000 accepts API/page requests immediately
+  import("./src/lib/db")
+    .then(({ ensureDatabaseTables }) => ensureDatabaseTables())
+    .catch((err) => {
+      console.error("Failed to initialize database tables:", err);
+    });
 }
 
 startServer().catch((err) => {

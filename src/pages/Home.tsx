@@ -69,41 +69,47 @@ export const Home: React.FC = () => {
           items={trendingMovies || []}
           type="movie"
           onItemClick={(item) => handleItemClick(item, 'movie')}
+          viewAllPath="/browse/trending?type=movie"
         />
         
         <Carousel 
           title="Popular on Platform" 
           items={popularMovies || []} 
           type="movie" 
-          onItemClick={(item) => handleItemClick(item, 'movie')} 
+          onItemClick={(item) => handleItemClick(item, 'movie')}
+          viewAllPath="/browse/popular?type=movie"
         />
 
         <Carousel 
           title="Top Rated" 
           items={topRatedMovies || []} 
           type="movie" 
-          onItemClick={(item) => handleItemClick(item, 'movie')} 
+          onItemClick={(item) => handleItemClick(item, 'movie')}
+          viewAllPath="/browse/top-rated?type=movie"
         />
 
         <Carousel 
           title="Action Movies" 
           items={actionMovies || []} 
           type="movie" 
-          onItemClick={(item) => handleItemClick(item, 'movie')} 
+          onItemClick={(item) => handleItemClick(item, 'movie')}
+          viewAllPath="/browse/genre?type=movie&genre=action"
         />
 
         <Carousel 
           title="Comedy Movies" 
           items={comedyMovies || []} 
           type="movie" 
-          onItemClick={(item) => handleItemClick(item, 'movie')} 
+          onItemClick={(item) => handleItemClick(item, 'movie')}
+          viewAllPath="/browse/genre?type=movie&genre=comedy"
         />
 
         <Carousel 
           title="Popular TV Shows" 
           items={popularTV || []} 
           type="tv" 
-          onItemClick={(item) => handleItemClick(item, 'tv')} 
+          onItemClick={(item) => handleItemClick(item, 'tv')}
+          viewAllPath="/browse/popular?type=tv"
         />
       </div>
 
@@ -111,6 +117,7 @@ export const Home: React.FC = () => {
       <AnimatePresence>
         {selectedItem && (
           <MovieDetail
+            key={selectedItem.id}
             item={selectedItem}
             type={detailType}
             onClose={() => setSelectedItem(null)}

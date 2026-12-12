@@ -69,6 +69,7 @@ export const Watchlist: React.FC = () => {
       <AnimatePresence>
         {selectedItem && (
           <MovieDetail
+            key={selectedItem.tmdb_id || selectedItem.id}
             item={selectedItem}
             type={selectedItem.media_type}
             onClose={() => setSelectedItem(null)}

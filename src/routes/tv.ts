@@ -84,6 +84,15 @@ router.get('/:id/similar', async (req, res) => {
   }
 });
 
+router.get('/:id/related', async (req, res) => {
+  try {
+    const data = await tmdbService.getRelated('tv', req.params.id);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch related TV shows' });
+  }
+});
+
 router.get('/:id/season/:seasonNumber', async (req, res) => {
   try {
     const data = await tmdbService.getSeasonDetails(req.params.id, req.params.seasonNumber);

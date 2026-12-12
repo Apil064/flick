@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ChevronRight } from 'lucide-react';
 import { useNowPlaying, useOnAir } from '../hooks/useMovies';
 import { MovieCard } from '../components/MovieCard';
 import { MovieDetail } from './MovieDetail';
@@ -18,23 +20,31 @@ export const NewAndPopular: React.FC = () => {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 mb-12">
         <h1 className="text-4xl md:text-5xl font-black tracking-tighter">New & Popular</h1>
         
-        <div className="flex bg-bg-secondary p-1 rounded-full border border-white/5">
-          <button
-            onClick={() => setActiveTab('movies')}
-            className={`px-8 py-2 rounded-full text-sm font-bold transition-all ${
-              activeTab === 'movies' ? 'bg-accent-red text-white shadow-lg' : 'text-text-secondary hover:text-white'
-            }`}
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex bg-bg-secondary p-1 rounded-full border border-white/5">
+            <button
+              onClick={() => setActiveTab('movies')}
+              className={`px-8 py-2 rounded-full text-sm font-bold transition-all ${
+                activeTab === 'movies' ? 'bg-accent-red text-white shadow-lg' : 'text-text-secondary hover:text-white'
+              }`}
+            >
+              New Movies
+            </button>
+            <button
+              onClick={() => setActiveTab('tv')}
+              className={`px-8 py-2 rounded-full text-sm font-bold transition-all ${
+                activeTab === 'tv' ? 'bg-accent-red text-white shadow-lg' : 'text-text-secondary hover:text-white'
+              }`}
+            >
+              New TV Shows
+            </button>
+          </div>
+          <Link
+            to={activeTab === 'movies' ? '/browse/now-playing?type=movie' : '/browse/on-air?type=tv'}
+            className="text-xs font-black uppercase tracking-widest text-accent-red hover:text-white transition-colors flex items-center gap-1"
           >
-            New Movies
-          </button>
-          <button
-            onClick={() => setActiveTab('tv')}
-            className={`px-8 py-2 rounded-full text-sm font-bold transition-all ${
-              activeTab === 'tv' ? 'bg-accent-red text-white shadow-lg' : 'text-text-secondary hover:text-white'
-            }`}
-          >
-            New TV Shows
-          </button>
+            View All <ChevronRight className="w-4 h-4" />
+          </Link>
         </div>
       </div>
 
@@ -58,9 +68,11 @@ export const NewAndPopular: React.FC = () => {
       <AnimatePresence>
         {selectedItem && (
           <MovieDetail
+            key={selectedItem.id}
             item={selectedItem}
             type={activeTab === 'movies' ? 'movie' : 'tv'}
             onClose={() => setSelectedItem(null)}
+            onItemClick={(nextItem) => setSelectedItem(nextItem)}
           />
         )}
       </AnimatePresence>

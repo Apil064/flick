@@ -82,18 +82,44 @@ export const TVShows: React.FC = () => {
       </div>
 
       <div className="space-y-4 pt-8">
-        <Carousel title={`${activeGenre.name} Shows`} items={genreTV || []} type="tv" onItemClick={handleItemClick} />
-        <Carousel title="Trending TV" items={trending || []} type="tv" onItemClick={handleItemClick} />
-        <Carousel title="Popular TV" items={popular || []} type="tv" onItemClick={handleItemClick} />
-        <Carousel title="Top Rated" items={topRated || []} type="tv" onItemClick={handleItemClick} />
+        <Carousel
+          title={`${activeGenre.name} Shows`}
+          items={genreTV || []}
+          type="tv"
+          onItemClick={handleItemClick}
+          viewAllPath={`/browse/genre?type=tv&genre=${activeGenre.id}&title=${encodeURIComponent(`${activeGenre.name} Shows`)}`}
+        />
+        <Carousel
+          title="Trending TV"
+          items={trending || []}
+          type="tv"
+          onItemClick={handleItemClick}
+          viewAllPath="/browse/trending?type=tv"
+        />
+        <Carousel
+          title="Popular TV"
+          items={popular || []}
+          type="tv"
+          onItemClick={handleItemClick}
+          viewAllPath="/browse/popular?type=tv"
+        />
+        <Carousel
+          title="Top Rated"
+          items={topRated || []}
+          type="tv"
+          onItemClick={handleItemClick}
+          viewAllPath="/browse/top-rated?type=tv"
+        />
       </div>
 
       <AnimatePresence>
         {selectedItem && (
           <MovieDetail
+            key={selectedItem.id}
             item={selectedItem}
             type="tv"
             onClose={() => setSelectedItem(null)}
+            onItemClick={(nextItem) => setSelectedItem(nextItem)}
           />
         )}
       </AnimatePresence>
