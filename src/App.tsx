@@ -10,7 +10,10 @@ import { NewAndPopular } from './pages/NewAndPopular';
 import { Watchlist } from './pages/Watchlist';
 import { WatchHistory } from './pages/WatchHistory';
 import { Profile } from './pages/Profile';
+import { RoomPage } from './pages/RoomPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { WatchPartyProvider } from './context/WatchPartyContext';
+import { WatchPartyModal } from './components/WatchPartyModal';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -36,24 +39,27 @@ function App() {
   const content = (
     <QueryClientProvider client={queryClient}>
       <Router>
-        <div className="min-h-screen bg-bg-primary text-white selection:bg-accent-red selection:text-white">
-          {showAuthError && (
-            <div className="bg-accent-red/20 border-b border-accent-red/50 p-2 text-center text-[10px] font-bold uppercase tracking-widest text-white z-[300] relative">
-              Authentication Configuration Error: Invalid Clerk Key
-            </div>
-          )}
-          <Navbar />
-          <main>
-            <Routes>
-              <Route path="/" element={<Home />} />
-              <Route path="/movies" element={<Movies />} />
-              <Route path="/tv" element={<TVShows />} />
-              <Route path="/new" element={<NewAndPopular />} />
-              <Route path="/watchlist" element={<Watchlist />} />
-              <Route path="/history" element={<WatchHistory />} />
-              <Route path="/profile" element={<Profile />} />
-            </Routes>
-          </main>
+        <WatchPartyProvider>
+          <div className="min-h-screen bg-bg-primary text-white selection:bg-accent-red selection:text-white">
+            {showAuthError && (
+              <div className="bg-accent-red/20 border-b border-accent-red/50 p-2 text-center text-[10px] font-bold uppercase tracking-widest text-white z-[300] relative">
+                Authentication Configuration Error: Invalid Clerk Key
+              </div>
+            )}
+            <Navbar />
+            <main>
+              <Routes>
+                <Route path="/" element={<Home />} />
+                <Route path="/movies" element={<Movies />} />
+                <Route path="/tv" element={<TVShows />} />
+                <Route path="/new" element={<NewAndPopular />} />
+                <Route path="/watchlist" element={<Watchlist />} />
+                <Route path="/history" element={<WatchHistory />} />
+                <Route path="/profile" element={<Profile />} />
+                <Route path="/room/:roomId" element={<RoomPage />} />
+              </Routes>
+            </main>
+            <WatchPartyModal />
           
           {/* Footer */}
           <footer className="py-20 px-6 md:px-16 border-t border-white/5 bg-bg-primary">
@@ -100,6 +106,7 @@ function App() {
             </div>
           </footer>
         </div>
+        </WatchPartyProvider>
       </Router>
     </QueryClientProvider>
   );

@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server } from 'lucide-react';
+import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server, Users } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useTVSeason, useSaveProgress } from '../hooks/useMovies';
+import { useWatchParty } from '../context/WatchPartyContext';
+import { WatchPartyPanel } from './WatchPartyPanel';
 
 interface EmbedPlayerProps {
   tmdbId: string;
@@ -13,17 +15,35 @@ interface EmbedPlayerProps {
   posterPath?: string;
   backdropPath?: string;
   startTime?: number;
+  initialShowWatchParty?: boolean;
+  onLeaveRoom?: () => void;
 }
 
 export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({ 
-  tmdbId, type, season = 1, episode = 1, title, onClose, posterPath, backdropPath, startTime = 0 
+  tmdbId,
+  type,
+  season = 1,
+  episode = 1,
+  title,
+  onClose,
+  posterPath,
+  backdropPath,
+  startTime = 0,
+  initialShowWatchParty = false,
+  onLeaveRoom,
 }) => {
-  const [currentSeason, setCurrentSeason] = useState(season);
-  const [currentEpisode, setCurrentEpisode] = useState(episode);
-  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>('server1');
+  const { room, isHost, sendHostUpdate, sendHostTime } = useWatchParty();
+
+  const useRoomDefaults = Boolean(room && (!tmdbId || room.state.tmdbId === tmdbId));
+  const [currentSeason, setCurrentSeason] = useState(useRoomDefaults ? (room?.state.season || season) : season);
+  const [currentEpisode, setCurrentEpisode] = useState(useRoomDefaults ? (room?.state.episode || episode) : episode);
+  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>(room?.state.server || 'server1');
   const [showEpisodeList, setShowEpisodeList] = useState(false);
+  const [showWatchParty, setShowWatchParty] = useState(initialShowWatchParty);
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [autoNext, setAutoNext] = useState(true);
+  const [syncStartTime, setSyncStartTime] = useState<number | null>(null);
+  const [syncNonce, setSyncNonce] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -33,13 +53,25 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   
   const showControlsRef = useRef(true);
   const showEpisodeListRef = useRef(showEpisodeList);
+  const showWatchPartyRef = useRef(showWatchParty);
   const isHoveringControlsRef = useRef(isHoveringControls);
   const hideTimerRef = useRef<NodeJS.Timeout | null>(null);
   const lastResetRef = useRef<number>(0);
 
+  const inRoom = Boolean(room);
+  const activeTmdbId = inRoom && room?.state.tmdbId ? room.state.tmdbId : tmdbId;
+  const activeType = inRoom && room?.state.type ? room.state.type : type;
+  const activeTitle = inRoom && room?.state.title ? room.state.title : title;
+  const activePosterPath = inRoom && room?.state.posterPath !== undefined ? room.state.posterPath : posterPath;
+  const activeBackdropPath = inRoom && room?.state.backdropPath !== undefined ? room.state.backdropPath : backdropPath;
+
   useEffect(() => {
     showEpisodeListRef.current = showEpisodeList;
   }, [showEpisodeList]);
+
+  useEffect(() => {
+    showWatchPartyRef.current = showWatchParty;
+  }, [showWatchParty]);
 
   useEffect(() => {
     isHoveringControlsRef.current = isHoveringControls;
@@ -61,7 +93,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         hideTimerRef.current = null;
       }
 
-      if (!showEpisodeListRef.current && !isHoveringControlsRef.current) {
+      if (!showEpisodeListRef.current && !showWatchPartyRef.current && !isHoveringControlsRef.current) {
         hideTimerRef.current = setTimeout(() => {
           showControlsRef.current = false;
           setShowControls(false);
@@ -75,7 +107,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     return () => {
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     };
-  }, [showEpisodeList, isHoveringControls, isFullscreen]);
+  }, [showEpisodeList, showWatchParty, isHoveringControls, isFullscreen]);
 
   useEffect(() => {
     const handleActivity = () => {
@@ -154,8 +186,8 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     };
   }, []);
   
-  const { data: details } = useMovieDetails(type, tmdbId);
-  const { data: seasonDetails } = useTVSeason(tmdbId, currentSeason);
+  const { data: details } = useMovieDetails(activeType, activeTmdbId);
+  const { data: seasonDetails } = useTVSeason(activeTmdbId, currentSeason);
   const { mutate: saveProgress } = useSaveProgress();
   const [localProgress, setLocalProgress] = useState(startTime);
   const [localDuration, setLocalDuration] = useState(0);
@@ -171,15 +203,67 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       .replace('https://image.tmdb.org/t/p/w780', '');
   };
 
+  // If the host launches EmbedPlayer for a new title while already hosting a room, broadcast the change
+  useEffect(() => {
+    if (!room || !isHost || !tmdbId) return;
+    if (
+      room.state.tmdbId !== tmdbId ||
+      room.state.type !== type ||
+      (type === 'tv' && (room.state.season !== season || room.state.episode !== episode))
+    ) {
+      sendHostUpdate({
+        tmdbId,
+        type,
+        season,
+        episode,
+        title: title || 'Untitled',
+        posterPath,
+        backdropPath,
+        hostTime: startTime,
+      });
+    }
+  }, [tmdbId, type, season, episode]);
+
+  // Sync member's player to host's state updates (movie / episode / server)
+  useEffect(() => {
+    if (!room || isHost) return;
+    if (room.state.season && room.state.season !== currentSeason) {
+      setCurrentSeason(room.state.season);
+    }
+    if (room.state.episode && room.state.episode !== currentEpisode) {
+      setCurrentEpisode(room.state.episode);
+    }
+    if (room.state.server && room.state.server !== selectedServer) {
+      setSelectedServer(room.state.server);
+    }
+  }, [
+    room?.state.tmdbId,
+    room?.state.type,
+    room?.state.season,
+    room?.state.episode,
+    room?.state.server,
+    isHost,
+  ]);
+
+  // Host emits current progress (from postMessage progressRef) every 5 seconds
+  useEffect(() => {
+    if (!room || !isHost) return;
+    sendHostTime(progressRef.current);
+    const interval = setInterval(() => {
+      sendHostTime(progressRef.current);
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [room?.roomId, isHost, sendHostTime]);
+
   const handleEpisodeChange = (s: number, e: number) => {
     const duration = localDuration || (details?.episode_run_time?.[0] || 45) * 60;
     
     saveProgress({
-      tmdb_id: tmdbId,
-      media_type: type,
-      title: title,
-      poster_path: getCleanPath(posterPath || details?.poster_url),
-      backdrop_path: getCleanPath(backdropPath || details?.backdrop_url),
+      tmdb_id: activeTmdbId,
+      media_type: activeType,
+      title: activeTitle,
+      poster_path: getCleanPath(activePosterPath || details?.poster_url),
+      backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
       season: currentSeason,
       episode: currentEpisode,
       progress_seconds: Math.floor(localProgress),
@@ -188,24 +272,54 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
     setCurrentSeason(s);
     setCurrentEpisode(e);
+    setSyncStartTime(null);
     setLocalProgress(0);
     progressRef.current = 0;
+
+    if (room && isHost) {
+      sendHostUpdate({
+        season: s,
+        episode: e,
+        hostTime: 0,
+      });
+    }
+
     if (window.innerWidth < 768) setShowEpisodeList(false);
   };
 
+  const handleServerChange = (server: 'server1' | 'server2') => {
+    setSelectedServer(server);
+    setSyncStartTime(null);
+    resetHideTimer();
+    if (room && isHost) {
+      sendHostUpdate({
+        server,
+        hostTime: progressRef.current,
+      });
+    }
+  };
+
+  const handleSyncToHost = (hostTime: number) => {
+    const target = Math.max(0, Math.floor(hostTime));
+    setSyncStartTime(target);
+    setSyncNonce((n) => n + 1);
+    setLocalProgress(target);
+    progressRef.current = target;
+  };
+
   const handleClose = () => {
-    const duration = durationRef.current || (type === 'movie' 
+    const duration = durationRef.current || (activeType === 'movie' 
       ? (details?.runtime || 120) * 60 
       : (details?.episode_run_time?.[0] || 45) * 60);
 
     saveProgress({
-      tmdb_id: tmdbId,
-      media_type: type,
-      title: title,
-      poster_path: getCleanPath(posterPath || details?.poster_url),
-      backdrop_path: getCleanPath(backdropPath || details?.backdrop_url),
-      season: type === 'tv' ? currentSeason : 0,
-      episode: type === 'tv' ? currentEpisode : 0,
+      tmdb_id: activeTmdbId,
+      media_type: activeType,
+      title: activeTitle,
+      poster_path: getCleanPath(activePosterPath || details?.poster_url),
+      backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
+      season: activeType === 'tv' ? currentSeason : 0,
+      episode: activeType === 'tv' ? currentEpisode : 0,
       progress_seconds: Math.floor(progressRef.current),
       duration_seconds: Math.floor(duration)
     });
@@ -291,11 +405,11 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   useEffect(() => {
     setLocalProgress(startTime);
     progressRef.current = startTime;
-  }, [startTime, tmdbId, currentSeason, currentEpisode]);
+  }, [startTime, activeTmdbId, currentSeason, currentEpisode]);
 
   // Auto-next logic - reading from refs for stability
   useEffect(() => {
-    if (!autoNext || type !== 'tv' || !details || !seasonDetails) return;
+    if (!autoNext || activeType !== 'tv' || !details || !seasonDetails) return;
     
     const checkAutoNext = () => {
       const duration = durationRef.current || (details?.episode_run_time?.[0] || 45) * 60;
@@ -318,22 +432,22 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
     const interval = setInterval(checkAutoNext, 10000);
     return () => clearInterval(interval);
-  }, [autoNext, type, details, seasonDetails, currentEpisode, currentSeason]);
+  }, [autoNext, activeType, details, seasonDetails, currentEpisode, currentSeason]);
 
   useEffect(() => {
     const buildProgressData = () => {
-      const duration = durationRef.current || (type === 'movie' 
+      const duration = durationRef.current || (activeType === 'movie' 
         ? (details?.runtime || 120) * 60 
         : (details?.episode_run_time?.[0] || 45) * 60);
 
       return {
-        tmdb_id: tmdbId,
-        media_type: type,
-        title: title,
-        poster_path: getCleanPath(posterPath || details?.poster_url),
-        backdrop_path: getCleanPath(backdropPath || details?.backdrop_url),
-        season: type === 'tv' ? currentSeason : 0,
-        episode: type === 'tv' ? currentEpisode : 0,
+        tmdb_id: activeTmdbId,
+        media_type: activeType,
+        title: activeTitle,
+        poster_path: getCleanPath(activePosterPath || details?.poster_url),
+        backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
+        season: activeType === 'tv' ? currentSeason : 0,
+        episode: activeType === 'tv' ? currentEpisode : 0,
         progress_seconds: Math.floor(progressRef.current),
         duration_seconds: Math.floor(duration)
       };
@@ -363,41 +477,56 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       saveProgress(buildProgressData());
     }, 2000);
 
-    window.addEventListener('beforeunload', handleUnload);
-    window.addEventListener('visibilitychange', () => {
+    const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         handleUnload();
       }
-    });
+    };
+
+    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       clearInterval(saveInterval);
       clearTimeout(initialSaveTimeout);
       window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('visibilitychange', handleVisibilityChange);
       handleUnload();
     };
-  }, [tmdbId, type, currentSeason, currentEpisode, title, posterPath, backdropPath, details]);
+  }, [activeTmdbId, activeType, currentSeason, currentEpisode, activeTitle, activePosterPath, activeBackdropPath, details]);
 
-  const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
+  const effectiveStartTime = syncStartTime !== null ? syncStartTime : startTime;
+  const timeParams = effectiveStartTime > 0 ? `&startAt=${effectiveStartTime}&t=${effectiveStartTime}&progress=${effectiveStartTime}` : '';
   const playerUrl = selectedServer === 'server1'
-    ? (type === 'movie'
-        ? `https://embedmaster.link/movie/${tmdbId}`
-        : `https://embedmaster.link/tv/${tmdbId}/${currentSeason}/${currentEpisode}`)
-    : (type === 'movie'
-        ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
-        : `https://player.videasy.net/tv/${tmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`);
+    ? (activeType === 'movie'
+        ? `https://embedmaster.link/movie/${activeTmdbId}`
+        : `https://embedmaster.link/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}`)
+    : (activeType === 'movie'
+        ? `https://player.videasy.net/movie/${activeTmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
+        : `https://player.videasy.net/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Ignore shortcuts while typing in chat or search inputs
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        if (e.key === 'Escape') {
+          target.blur();
+        }
+        return;
+      }
       if (e.key === 'Escape') {
         handleClose();
       } else if (e.key.toLowerCase() === 'l' || e.key.toLowerCase() === 'e') {
-        if (type === 'tv') setShowEpisodeList(prev => !prev);
+        if (activeType === 'tv') {
+          setShowWatchParty(false);
+          setShowEpisodeList(prev => !prev);
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [type, details, currentSeason, currentEpisode, title, posterPath, backdropPath]);
+  }, [activeType, details, currentSeason, currentEpisode, activeTitle, activePosterPath, activeBackdropPath]);
 
   const filteredEpisodes = seasonDetails?.episodes?.filter((ep: any) => 
     ep.name.toLowerCase().includes(episodeSearch.toLowerCase()) ||
@@ -415,7 +544,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       {/* Video Container */}
       <div 
         className={`flex-1 relative bg-black select-none ${
-          !showControls && !showEpisodeList && !isHoveringControls ? 'cursor-none' : 'cursor-default'
+          !showControls && !showEpisodeList && !showWatchParty && !isHoveringControls ? 'cursor-none' : 'cursor-default'
         }`}
         onMouseMove={resetHideTimer}
         onTouchStart={resetHideTimer}
@@ -426,7 +555,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             onMouseEnter={() => setIsHoveringControls(true)}
             onMouseLeave={() => setIsHoveringControls(false)}
             className={`absolute top-0 left-0 right-0 z-50 h-24 px-6 flex items-center justify-between bg-gradient-to-b from-black/95 via-black/50 to-transparent transition-all duration-300 ease-out ${
-              showControls || showEpisodeList || isHoveringControls
+              showControls || showEpisodeList || showWatchParty || isHoveringControls
                 ? 'opacity-100 translate-y-0 pointer-events-auto'
                 : 'opacity-0 -translate-y-4 pointer-events-none'
             }`}
@@ -434,16 +563,16 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             <div className="flex items-center gap-6 pointer-events-auto">
               <button
                 onClick={handleClose}
-                title="Back / Close"
+                title="Close"
                 className="p-2.5 bg-black/40 backdrop-blur-xl hover:bg-white/10 rounded-full transition-all border border-white/10 group shadow-2xl"
               >
-                <ChevronLeft className="w-6 h-6 group-hover:-translate-x-1 transition-transform text-white" />
+                <X className="w-6 h-6 group-hover:scale-110 transition-transform text-white" />
               </button>
               <div className="flex flex-col">
                 <h2 className="text-lg font-black tracking-tighter text-white drop-shadow-2xl truncate max-w-[180px] md:max-w-lg">
-                  {title}
+                  {activeTitle}
                 </h2>
-                {type === 'tv' && (
+                {activeType === 'tv' && (
                   <div className="flex items-center gap-2.5 mt-0.5">
                     <span className="text-[10px] text-accent-red font-black uppercase tracking-[0.2em] drop-shadow-md">
                       S{currentSeason} • E{currentEpisode}
@@ -465,12 +594,9 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                   <span className="text-[9px] font-black uppercase tracking-widest">Server</span>
                 </div>
                 <button
-                  onClick={() => {
-                    setSelectedServer('server1');
-                    resetHideTimer();
-                  }}
+                  onClick={() => handleServerChange('server1')}
                   title="Server 1 (EmbedMaster)"
-                  className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all ${
+                  className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all whitespace-nowrap ${
                     selectedServer === 'server1'
                       ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
                       : 'text-white/60 hover:text-white hover:bg-white/10'
@@ -479,12 +605,9 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                   Server 1
                 </button>
                 <button
-                  onClick={() => {
-                    setSelectedServer('server2');
-                    resetHideTimer();
-                  }}
+                  onClick={() => handleServerChange('server2')}
                   title="Server 2 (Videasy)"
-                  className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all ${
+                  className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all whitespace-nowrap ${
                     selectedServer === 'server2'
                       ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
                       : 'text-white/60 hover:text-white hover:bg-white/10'
@@ -494,13 +617,34 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                 </button>
               </div>
 
-              {type === 'tv' && (
+              {/* Watch Party Button */}
+              <button
+                onClick={() => {
+                  setShowEpisodeList(false);
+                  setShowWatchParty((prev) => !prev);
+                  resetHideTimer();
+                }}
+                title="Watch Party"
+                className={`flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border backdrop-blur-xl shadow-2xl whitespace-nowrap ${
+                  showWatchParty || room
+                    ? 'bg-accent-red border-accent-red text-white'
+                    : 'bg-black/40 border-white/10 text-white hover:bg-white/10'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">
+                  {room ? `Party · ${room.roomId}` : 'Watch Party'}
+                </span>
+              </button>
+
+              {activeType === 'tv' && (
                 <button
                   onClick={() => {
+                    setShowWatchParty(false);
                     setShowEpisodeList(!showEpisodeList);
                     resetHideTimer();
                   }}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border backdrop-blur-xl shadow-2xl ${
+                  className={`flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border backdrop-blur-xl shadow-2xl whitespace-nowrap ${
                     showEpisodeList 
                       ? 'bg-accent-red border-accent-red text-white' 
                       : 'bg-black/40 border-white/10 text-white hover:bg-white/10'
@@ -529,7 +673,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           </div>
 
           <iframe
-            key={`${selectedServer}-${type}-${tmdbId}-${currentSeason}-${currentEpisode}`}
+            key={`${selectedServer}-${activeType}-${activeTmdbId}-${currentSeason}-${currentEpisode}-${syncNonce}`}
             ref={iframeRef}
             src={playerUrl}
             className="w-full h-full border-none"
@@ -539,9 +683,32 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           />
         </>
 
+        {/* Watch Party Side Panel */}
+        <AnimatePresence>
+          {showWatchParty && (
+            <WatchPartyPanel
+              currentMedia={{
+                tmdbId: activeTmdbId,
+                type: activeType,
+                season: currentSeason,
+                episode: currentEpisode,
+                server: selectedServer,
+                title: activeTitle || 'Untitled',
+                posterPath: activePosterPath,
+                backdropPath: activeBackdropPath,
+                hostTime: progressRef.current,
+              }}
+              ownTime={localProgress}
+              onSyncToHost={handleSyncToHost}
+              onClose={() => setShowWatchParty(false)}
+              onLeaveRoom={onLeaveRoom}
+            />
+          )}
+        </AnimatePresence>
+
         {/* Episode Sidebar */}
         <AnimatePresence>
-          {showEpisodeList && type === 'tv' && (
+          {showEpisodeList && activeType === 'tv' && (
             <motion.div
               initial={{ x: '100%' }}
               animate={{ x: 0 }}

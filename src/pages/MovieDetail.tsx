@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { X, Play, Plus, Star, Clock, Calendar, ChevronRight, Check } from 'lucide-react';
+import { X, Play, Plus, Star, Clock, Calendar, ChevronRight, Check, Users } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useMovieCredits, useSimilar, useAddToWatchlist, useRemoveFromWatchlist, useWatchlist, useTVSeason } from '../hooks/useMovies';
 import { EmbedPlayer } from '../components/EmbedPlayer';
 import { useUser } from '@clerk/clerk-react';
+import { useWatchParty } from '../context/WatchPartyContext';
 
 interface MovieDetailProps {
   item: any;
@@ -14,7 +15,9 @@ interface MovieDetailProps {
 
 export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, onItemClick }) => {
   const { isSignedIn } = useUser();
+  const { openWatchPartyModal } = useWatchParty();
   const [showPlayer, setShowPlayer] = useState(false);
+  const [openWithWatchParty, setOpenWithWatchParty] = useState(false);
   const [selectedEpisode, setSelectedEpisode] = useState({
     season: item?.season || 1,
     episode: item?.episode || 1,
@@ -40,7 +43,7 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
 
   const isInWatchlist = watchlist?.some((w: any) => String(w.tmdb_id) === String(item.id));
 
-  const handleWatchNow = (s = 1, e = 1, t = 0) => {
+  const handleWatchNow = (s = 1, e = 1, t = 0, withWatchParty = false) => {
     const cleanPoster = item.poster_path || item.poster_url?.replace('https://image.tmdb.org/t/p/w500', '').replace('https://image.tmdb.org/t/p/original', '').replace('https://image.tmdb.org/t/p/w780', '');
     const cleanBackdrop = item.backdrop_path || item.backdrop_url?.replace('https://image.tmdb.org/t/p/original', '').replace('https://image.tmdb.org/t/p/w500', '').replace('https://image.tmdb.org/t/p/w780', '');
 
@@ -52,7 +55,27 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
       posterPath: cleanPoster,
       backdropPath: cleanBackdrop
     });
+    setOpenWithWatchParty(withWatchParty);
     setShowPlayer(true);
+  };
+
+  const handleWatchPartyClick = () => {
+    const cleanPoster = item.poster_path || item.poster_url?.replace('https://image.tmdb.org/t/p/w500', '').replace('https://image.tmdb.org/t/p/original', '').replace('https://image.tmdb.org/t/p/w780', '');
+    const cleanBackdrop = item.backdrop_path || item.backdrop_url?.replace('https://image.tmdb.org/t/p/original', '').replace('https://image.tmdb.org/t/p/w500', '').replace('https://image.tmdb.org/t/p/w780', '');
+
+    openWatchPartyModal(
+      {
+        tmdbId: item.id.toString(),
+        type,
+        season: activeSeason,
+        episode: 1,
+        title: item.title || item.name,
+        posterPath: cleanPoster,
+        backdropPath: cleanBackdrop,
+        hostTime: item.progress_seconds || 0,
+      },
+      () => handleWatchNow(activeSeason, 1, item.progress_seconds || 0, true)
+    );
   };
 
   const handleWatchlistClick = () => {
@@ -169,15 +192,22 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
             <div className="flex flex-wrap gap-4">
               <button
                 onClick={() => handleWatchNow()}
-                className="flex-1 md:flex-none px-10 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl"
+                className="flex-1 md:flex-none px-10 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl whitespace-nowrap"
               >
                 <Play className="w-6 h-6 fill-black group-hover:scale-110 transition-transform" />
                 WATCH NOW
               </button>
               <button
+                onClick={handleWatchPartyClick}
+                className="flex-1 md:flex-none px-8 py-4 bg-accent-red hover:bg-red-700 text-white font-black rounded-full transition-all flex items-center justify-center gap-3 shadow-xl shadow-accent-red/20 whitespace-nowrap"
+              >
+                <Users className="w-5 h-5" />
+                WATCH PARTY
+              </button>
+              <button
                 onClick={handleWatchlistClick}
                 disabled={!isSignedIn}
-                className={`flex-1 md:flex-none px-10 py-4 font-black rounded-full transition-all border flex items-center justify-center gap-3 shadow-2xl group/watchlist ${
+                className={`flex-1 md:flex-none px-10 py-4 font-black rounded-full transition-all border flex items-center justify-center gap-3 shadow-2xl group/watchlist whitespace-nowrap ${
                   isInWatchlist
                     ? 'bg-accent-red border-accent-red text-white scale-105 shadow-accent-red/20'
                     : 'bg-white/5 text-white hover:bg-white/10 border-white/20'
@@ -329,7 +359,11 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
             posterPath={selectedEpisode.posterPath}
             backdropPath={selectedEpisode.backdropPath}
             startTime={selectedEpisode.startTime}
-            onClose={() => setShowPlayer(false)}
+            initialShowWatchParty={openWithWatchParty}
+            onClose={() => {
+              setShowPlayer(false);
+              setOpenWithWatchParty(false);
+            }}
           />
         )}
       </AnimatePresence>
