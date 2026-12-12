@@ -256,6 +256,7 @@ export const useSaveProgress = () => {
     mutationFn: (data: any) => API.post('user/progress', data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['continue-watching'] });
+      queryClient.invalidateQueries({ queryKey: ['watch-history'] });
     },
   });
 };

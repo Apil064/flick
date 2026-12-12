@@ -37,7 +37,14 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onPlay }) =>
       <h2 className="text-xl md:text-3xl font-black tracking-tighter uppercase italic text-white/90 mb-8">Continue Watching</h2>
       <div className="flex gap-6 overflow-x-auto scrollbar-hide pb-6">
         {displayHistory.map((item: any) => {
-          const progress = item.duration_seconds > 0 ? (item.progress_seconds / item.duration_seconds) * 100 : 0;
+          const durationSec = Math.max(0, Number(item.duration_seconds) || 0);
+          const progressSec = Math.max(0, Number(item.progress_seconds) || 0);
+          const rawPct = durationSec > 0 ? (progressSec / durationSec) * 100 : 0;
+          const progress = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
+          const minutesLeft = durationSec > 0 ? Math.max(0, Math.floor((durationSec - progressSec) / 60)) : 0;
+          const tvSeason = Math.max(1, Number(item.season) || 1);
+          const tvEpisode = Math.max(1, Number(item.episode) || 1);
+
           return (
             <div
               key={item.id}
@@ -45,9 +52,9 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onPlay }) =>
               onClick={() => onPlay({
                 ...item,
                 id: item.tmdb_id,
-                progress_seconds: item.progress_seconds,
-                season: item.season,
-                episode: item.episode
+                progress_seconds: progressSec,
+                season: item.media_type === 'tv' ? tvSeason : item.season,
+                episode: item.media_type === 'tv' ? tvEpisode : item.episode
               })}
             >
               <div className="relative aspect-video rounded-2xl overflow-hidden mb-4 bg-white/5 border border-white/10 shadow-2xl">
@@ -72,14 +79,16 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onPlay }) =>
                 </div>
               </div>
               <div className="space-y-2 px-1">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h3 className="font-black truncate text-sm tracking-tight text-white/90">{item.title}</h3>
-                  <span className="text-[10px] font-black text-accent-red bg-accent-red/10 px-2 py-0.5 rounded-md">
-                    {Math.max(0, Math.floor((item.duration_seconds - item.progress_seconds) / 60))}M LEFT
-                  </span>
+                  {durationSec > 0 && (
+                    <span className="text-[10px] font-black text-accent-red tabular-nums shrink-0 whitespace-nowrap">
+                      {minutesLeft}M LEFT
+                    </span>
+                  )}
                 </div>
-                <p className="text-[10px] text-text-secondary font-black uppercase tracking-[0.2em] opacity-60">
-                  {item.media_type === 'tv' ? `S${item.season} • E${item.episode}` : 'Feature Film'}
+                <p className="text-[10px] text-text-secondary font-black uppercase tracking-[0.2em] opacity-60 tabular-nums">
+                  {item.media_type === 'tv' ? `S${tvSeason} • E${tvEpisode}` : 'Feature Film'}
                 </p>
               </div>
             </div>

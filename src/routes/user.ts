@@ -53,16 +53,20 @@ router.get('/continue-watching', async (req, res) => {
   try {
     // @ts-ignore
     const userId = req.auth.userId;
-    // Filter for anything not fully watched (under 95% complete), regardless of how little progress was made.
+    // Most recent unfinished entry per title, then sorted newest-first across titles
     const result = await query(
-      `SELECT * FROM watch_history 
-       WHERE user_id = $1 
-       AND (
-         duration_seconds = 0 
-         OR progress_seconds < duration_seconds * 0.95
-       )
-       ORDER BY last_watched DESC 
-       LIMIT 20`, 
+      `SELECT * FROM (
+         SELECT DISTINCT ON (tmdb_id) *
+         FROM watch_history
+         WHERE user_id = $1
+           AND (
+             duration_seconds = 0
+             OR progress_seconds < duration_seconds * 0.95
+           )
+         ORDER BY tmdb_id, last_watched DESC
+       ) AS latest_unfinished
+       ORDER BY last_watched DESC
+       LIMIT 20`,
       [userId]
     );
     res.json(result.rows);
@@ -78,21 +82,23 @@ router.post('/progress', async (req, res) => {
     const userId = req.auth.userId;
     const { tmdb_id, media_type, title, poster_path, backdrop_path, season, episode, progress_seconds, duration_seconds } = req.body;
     
-    const s = season || 0;
-    const e = episode || 0;
+    const s = Math.max(0, Math.floor(Number(season) || 0));
+    const e = Math.max(0, Math.floor(Number(episode) || 0));
+    const p = Math.max(0, Math.floor(Number(progress_seconds) || 0));
+    const d = Math.max(0, Math.floor(Number(duration_seconds) || 0));
 
     await query(
       `INSERT INTO watch_history (
         user_id, tmdb_id, media_type, title, poster_path, backdrop_path, season, episode, progress_seconds, duration_seconds, last_watched
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
       ON CONFLICT (user_id, tmdb_id, season, episode) DO UPDATE SET
-        progress_seconds = EXCLUDED.progress_seconds,
-        duration_seconds = EXCLUDED.duration_seconds,
+        progress_seconds = CASE WHEN EXCLUDED.progress_seconds > 0 THEN EXCLUDED.progress_seconds ELSE watch_history.progress_seconds END,
+        duration_seconds = CASE WHEN EXCLUDED.duration_seconds > 0 THEN EXCLUDED.duration_seconds ELSE watch_history.duration_seconds END,
         poster_path = COALESCE(NULLIF(EXCLUDED.poster_path, ''), watch_history.poster_path),
         backdrop_path = COALESCE(NULLIF(EXCLUDED.backdrop_path, ''), watch_history.backdrop_path),
         title = EXCLUDED.title,
         last_watched = NOW()`,
-      [userId, tmdb_id, media_type, title, poster_path, backdrop_path, s, e, progress_seconds, duration_seconds]
+      [userId, tmdb_id, media_type, title, poster_path, backdrop_path, s, e, p, d]
     );
     res.status(201).json({ success: true });
   } catch (error: any) {

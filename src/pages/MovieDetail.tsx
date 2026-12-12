@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { X, Play, Plus, Star, Clock, Calendar, ChevronRight, Check, Users } from 'lucide-react';
+import { X, Play, Plus, Star, Clock, Calendar, ChevronRight, Check, Users, RotateCcw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { useMovieDetails, useMovieCredits, useSimilar, useAddToWatchlist, useRemoveFromWatchlist, useWatchlist, useTVSeason } from '../hooks/useMovies';
+import { useMovieDetails, useMovieCredits, useSimilar, useAddToWatchlist, useRemoveFromWatchlist, useWatchlist, useTVSeason, useWatchHistory } from '../hooks/useMovies';
 import { EmbedPlayer } from '../components/EmbedPlayer';
 import { useUser } from '@clerk/clerk-react';
 import { useWatchParty } from '../context/WatchPartyContext';
@@ -35,6 +35,7 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
   const { data: similar } = useSimilar(type, itemId);
   const { data: seasonDetails } = useTVSeason(itemId, activeSeason);
   const { data: watchlist } = useWatchlist();
+  const { data: watchHistory } = useWatchHistory();
   const { mutate: addToWatchlist } = useAddToWatchlist();
   const { mutate: removeFromWatchlist } = useRemoveFromWatchlist();
 
@@ -42,6 +43,32 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
   if (!item) return null;
 
   const isInWatchlist = watchlist?.some((w: any) => String(w.tmdb_id) === String(item.id));
+
+  const matchingHistory = (watchHistory || [])
+    .filter((entry: any) => String(entry.tmdb_id) === String(itemId))
+    .sort((a: any, b: any) => {
+      const ta = new Date(a.last_watched || 0).getTime();
+      const tb = new Date(b.last_watched || 0).getTime();
+      return tb - ta;
+    });
+  const latestSaved = matchingHistory[0];
+  const savedProgressSec = Math.max(0, Number(latestSaved?.progress_seconds) || 0);
+  const savedDurationSec = Math.max(0, Number(latestSaved?.duration_seconds) || 0);
+  const hasSavedProgress = Boolean(latestSaved && savedProgressSec > 0);
+  const savedSeason = type === 'tv' ? Math.max(1, Number(latestSaved?.season) || 1) : 1;
+  const savedEpisode = type === 'tv' ? Math.max(1, Number(latestSaved?.episode) || 1) : 1;
+
+  const formatTimeLeft = (progressSec: number, durationSec: number): string => {
+    if (durationSec <= 0) return '';
+    const remaining = Math.max(0, durationSec - progressSec);
+    if (remaining <= 0) return '0m left';
+    const hours = Math.floor(remaining / 3600);
+    const mins = Math.floor((remaining % 3600) / 60);
+    if (hours > 0) return `${hours}h ${mins}m left`;
+    if (mins > 0) return `${mins}m left`;
+    return '<1m left';
+  };
+  const resumeTimeLeft = hasSavedProgress ? formatTimeLeft(savedProgressSec, savedDurationSec) : '';
 
   const handleWatchNow = (s = 1, e = 1, t = 0, withWatchParty = false) => {
     const cleanPoster = item.poster_path || item.poster_url?.replace('https://image.tmdb.org/t/p/w500', '').replace('https://image.tmdb.org/t/p/original', '').replace('https://image.tmdb.org/t/p/w780', '');
@@ -190,13 +217,35 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
             </div>
 
             <div className="flex flex-wrap gap-4">
-              <button
-                onClick={() => handleWatchNow()}
-                className="flex-1 md:flex-none px-10 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl whitespace-nowrap"
-              >
-                <Play className="w-6 h-6 fill-black group-hover:scale-110 transition-transform" />
-                WATCH NOW
-              </button>
+              {hasSavedProgress ? (
+                <>
+                  <button
+                    onClick={() => handleWatchNow(savedSeason, savedEpisode, savedProgressSec)}
+                    className="flex-1 md:flex-none px-8 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl whitespace-nowrap shrink-0"
+                  >
+                    <Play className="w-5 h-5 fill-black group-hover:scale-110 transition-transform shrink-0" />
+                    <span className="tabular-nums">
+                      RESUME{type === 'tv' ? ` S${savedSeason}·E${savedEpisode}` : ''}
+                      {resumeTimeLeft ? ` · ${resumeTimeLeft}` : ''}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => handleWatchNow(1, 1, 0)}
+                    className="px-6 py-4 bg-white/10 hover:bg-white/20 text-white font-bold text-xs uppercase tracking-wider rounded-full transition-all border border-white/15 flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="w-4 h-4 shrink-0" />
+                    START OVER
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={() => handleWatchNow()}
+                  className="flex-1 md:flex-none px-10 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl whitespace-nowrap"
+                >
+                  <Play className="w-6 h-6 fill-black group-hover:scale-110 transition-transform" />
+                  WATCH NOW
+                </button>
+              )}
               <button
                 onClick={handleWatchPartyClick}
                 className="flex-1 md:flex-none px-8 py-4 bg-accent-red hover:bg-red-700 text-white font-black rounded-full transition-all flex items-center justify-center gap-3 shadow-xl shadow-accent-red/20 whitespace-nowrap"

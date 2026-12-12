@@ -600,20 +600,13 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, "0.0.0.0", async () => {
+  const { ensureDatabaseTables } = await import("./src/lib/db");
+  await ensureDatabaseTables();
+
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`🚀 Server running on http://localhost:${PORT}`);
     console.log(`📡 API endpoints available at http://localhost:${PORT}/api`);
     console.log(`🎉 Socket.IO Watch Party server attached on port ${PORT}`);
-    
-    // Check DB Connection
-    try {
-      const { query } = await import("./src/lib/db");
-      await query("SELECT 1");
-      console.log("✅ Database connection successful");
-    } catch (err: any) {
-      console.error("⚠️ Database connection failed. Watchlist and History features may not work.");
-      console.error("   Error:", err.message);
-    }
   });
 }
 
