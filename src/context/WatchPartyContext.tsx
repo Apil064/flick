@@ -1,7 +1,14 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { useUser } from '@clerk/clerk-react';
-import type { WatchPartyRoom, RoomMediaState, ChatMessage } from '../types/watchParty';
+import { useUser, useAuth } from '@clerk/clerk-react';
+import type {
+  WatchPartyRoom,
+  RoomMediaState,
+  ChatMessage,
+  HostPlaybackAction,
+  HostPlaybackEvent,
+  HostTimePayload,
+} from '../types/watchParty';
 
 export interface WatchPartyInitialMedia {
   tmdbId: string;
@@ -13,6 +20,28 @@ export interface WatchPartyInitialMedia {
   posterPath?: string;
   backdropPath?: string;
   hostTime?: number;
+  playing?: boolean;
+}
+
+export interface HostPlaybackSyncEvent extends HostPlaybackEvent {
+  estimatedDelaySec: number;
+}
+
+const GUEST_CLIENT_ID_KEY = 'flick_watch_party_client_id';
+
+function getOrCreateGuestClientId(): string {
+  try {
+    const existing = localStorage.getItem(GUEST_CLIENT_ID_KEY);
+    if (existing) return existing;
+    const uuid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `guest-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(GUEST_CLIENT_ID_KEY, uuid);
+    return uuid;
+  } catch {
+    return `guest-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
 }
 
 interface WatchPartyContextValue {
@@ -20,6 +49,7 @@ interface WatchPartyContextValue {
   messages: ChatMessage[];
   isHost: boolean;
   isConnected: boolean;
+  clientId: string;
   socketId: string | null;
   error: string | null;
   clearError: () => void;
@@ -27,8 +57,13 @@ interface WatchPartyContextValue {
   joinRoom: (roomId: string) => Promise<{ ok: boolean; room?: WatchPartyRoom; error?: string }>;
   leaveRoom: () => void;
   sendHostUpdate: (partialState: Partial<RoomMediaState>) => void;
-  sendHostTime: (hostTime: number) => void;
+  sendHostPlayback: (action: HostPlaybackAction, time: number) => void;
+  sendHostTime: (hostTime: number, playing?: boolean) => void;
   sendChatMessage: (text: string) => void;
+  subscribeHostPlayback: (cb: (event: HostPlaybackSyncEvent) => void) => () => void;
+  subscribeHostTime: (cb: (payload: HostTimePayload) => void) => () => void;
+  getEstimatedServerNow: () => number;
+  getExpectedHostTime: (state?: RoomMediaState | null) => number;
   // Modal control for MovieDetail / global triggers
   isModalOpen: boolean;
   modalInitialMedia: WatchPartyInitialMedia | null;
@@ -41,7 +76,13 @@ const WatchPartyContext = createContext<WatchPartyContextValue | null>(null);
 
 export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user } = useUser();
+  const { getToken } = useAuth();
   const socketRef = useRef<Socket | null>(null);
+  const guestIdRef = useRef<string | null>(null);
+  if (!guestIdRef.current) {
+    guestIdRef.current = getOrCreateGuestClientId();
+  }
+  const clientId = user?.id || guestIdRef.current;
 
   const [room, setRoom] = useState<WatchPartyRoom | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -57,6 +98,64 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   useEffect(() => {
     roomRef.current = room;
   }, [room]);
+
+  const clientIdRef = useRef<string>(clientId);
+  useEffect(() => {
+    clientIdRef.current = clientId;
+  }, [clientId]);
+
+  const getTokenRef = useRef(getToken);
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
+
+  const clockOffsetRef = useRef<number | null>(null);
+  const hostPlaybackListenersRef = useRef<Set<(event: HostPlaybackSyncEvent) => void>>(new Set());
+  const hostTimeListenersRef = useRef<Set<(payload: HostTimePayload) => void>>(new Set());
+
+  const updateClockOffset = useCallback((serverNow?: number, rttMs?: number) => {
+    if (typeof serverNow !== 'number' || !Number.isFinite(serverNow)) return;
+    const recvTime = Date.now();
+    const oneWayCompensation = typeof rttMs === 'number' && rttMs >= 0 ? rttMs / 2 : 0;
+    const sampleOffset = serverNow + oneWayCompensation - recvTime;
+
+    if (clockOffsetRef.current === null || Math.abs(sampleOffset - clockOffsetRef.current) > 2000) {
+      clockOffsetRef.current = sampleOffset;
+    } else if (typeof rttMs === 'number') {
+      clockOffsetRef.current = clockOffsetRef.current * 0.4 + sampleOffset * 0.6;
+    } else if (sampleOffset > clockOffsetRef.current) {
+      clockOffsetRef.current = clockOffsetRef.current * 0.5 + sampleOffset * 0.5;
+    }
+  }, []);
+
+  const getEstimatedServerNow = useCallback(() => {
+    return Date.now() + (clockOffsetRef.current ?? 0);
+  }, []);
+
+  const getExpectedHostTime = useCallback(
+    (state?: RoomMediaState | null) => {
+      if (!state) return 0;
+      const baseTime = Math.max(0, Number(state.hostTime) || 0);
+      if (!state.playing) return baseTime;
+      const elapsedSec = Math.max(0, (getEstimatedServerNow() - state.updatedAt) / 1000);
+      return Math.max(0, baseTime + elapsedSec);
+    },
+    [getEstimatedServerNow]
+  );
+
+  const subscribeHostPlayback = useCallback((cb: (event: HostPlaybackSyncEvent) => void) => {
+    hostPlaybackListenersRef.current.add(cb);
+    return () => {
+      hostPlaybackListenersRef.current.delete(cb);
+    };
+  }, []);
+
+  const subscribeHostTime = useCallback((cb: (payload: HostTimePayload) => void) => {
+    hostTimeListenersRef.current.add(cb);
+    return () => {
+      hostTimeListenersRef.current.delete(cb);
+    };
+  }, []);
 
   const getMemberName = useCallback(() => {
     if (!user) return 'Guest';
@@ -81,11 +180,42 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       path: '/socket.io',
       transports: ['websocket', 'polling'],
       autoConnect: true,
+      auth: (cb) => {
+        getTokenRef
+          .current()
+          .then((token) => cb({ token: token || '' }))
+          .catch(() => cb({ token: '' }));
+      },
     });
 
     socket.on('connect', () => {
       setIsConnected(true);
       setSocketId(socket.id || null);
+      setError(null);
+      if (roomRef.current) {
+        const sentAt = Date.now();
+        socket.emit(
+          'join_room',
+          {
+            roomId: roomRef.current.roomId,
+            clientId: clientIdRef.current,
+            memberName: getMemberName(),
+          },
+          (res: { ok: boolean; room?: WatchPartyRoom }) => {
+            if (res?.ok && res.room) {
+              updateClockOffset(res.room.serverNow, Date.now() - sentAt);
+              setRoom(res.room);
+            }
+          }
+        );
+      }
+    });
+
+    socket.on('connect_error', (err) => {
+      setIsConnected(false);
+      if (err?.message?.toLowerCase().includes('unauthorized')) {
+        setError('Please sign in to create or join a Watch Party.');
+      }
     });
 
     socket.on('disconnect', () => {
@@ -93,6 +223,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     });
 
     socket.on('room_state', (updatedRoom: WatchPartyRoom) => {
+      updateClockOffset(updatedRoom.serverNow);
       setRoom(updatedRoom);
       if (Array.isArray(updatedRoom.messages)) {
         setMessages((prev) => {
@@ -104,7 +235,8 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     });
 
-    socket.on('host_update', (newState: RoomMediaState) => {
+    socket.on('host_update', (newState: RoomMediaState & { serverNow?: number }) => {
+      updateClockOffset(newState.serverNow);
       setRoom((prev) => {
         if (!prev) return prev;
         return {
@@ -117,7 +249,33 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       });
     });
 
-    socket.on('host_time', (payload: { hostTime: number; updatedAt: number }) => {
+    socket.on('host_playback', (payload: HostPlaybackEvent) => {
+      updateClockOffset(payload.serverNow);
+      const estimatedServerNow = Date.now() + (clockOffsetRef.current ?? (payload.serverNow - Date.now()));
+      const estimatedDelaySec = Math.max(0, Math.min(5, (estimatedServerNow - payload.updatedAt) / 1000));
+
+      setRoom((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          state: {
+            ...prev.state,
+            hostTime: payload.time,
+            playing: payload.playing,
+            updatedAt: payload.updatedAt,
+          },
+        };
+      });
+
+      const syncEvent: HostPlaybackSyncEvent = {
+        ...payload,
+        estimatedDelaySec,
+      };
+      hostPlaybackListenersRef.current.forEach((cb) => cb(syncEvent));
+    });
+
+    socket.on('host_time', (payload: HostTimePayload) => {
+      updateClockOffset(payload.serverNow);
       setRoom((prev) => {
         if (!prev) return prev;
         return {
@@ -125,10 +283,12 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           state: {
             ...prev.state,
             hostTime: payload.hostTime,
+            playing: typeof payload.playing === 'boolean' ? payload.playing : prev.state.playing,
             updatedAt: payload.updatedAt,
           },
         };
       });
+      hostTimeListenersRef.current.forEach((cb) => cb(payload));
     });
 
     socket.on('chat_message', (msg: ChatMessage) => {
@@ -139,9 +299,15 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       });
     });
 
+    socket.on('chat_rate_limited', (payload: { error?: string }) => {
+      if (payload?.error) {
+        setError(payload.error);
+      }
+    });
+
     socketRef.current = socket;
     return socket;
-  }, []);
+  }, [updateClockOffset, getMemberName]);
 
   useEffect(() => {
     return () => {
@@ -159,24 +325,28 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const socket = ensureSocket();
 
         const emitCreate = () => {
+          const sentAt = Date.now();
           socket.emit(
             'create_room',
             {
+              clientId: clientIdRef.current,
               memberName: getMemberName(),
               state: {
                 tmdbId: initialState.tmdbId,
                 type: initialState.type,
                 season: initialState.season ?? 1,
                 episode: initialState.episode ?? 1,
-                server: initialState.server ?? 'server1',
+                server: 'server2',
                 title: initialState.title,
                 posterPath: initialState.posterPath,
                 backdropPath: initialState.backdropPath,
                 hostTime: initialState.hostTime ?? 0,
+                playing: Boolean(initialState.playing),
               },
             },
             (res: { ok: boolean; room?: WatchPartyRoom; error?: string }) => {
               if (res?.ok && res.room) {
+                updateClockOffset(res.room.serverNow, Date.now() - sentAt);
                 setRoom(res.room);
                 setMessages(res.room.messages || []);
                 setSocketId(socket.id || null);
@@ -193,11 +363,24 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         if (socket.connected) {
           emitCreate();
         } else {
-          socket.once('connect', emitCreate);
+          const onConnectError = (err: Error) => {
+            socket.off('connect', onConnect);
+            const msg = err?.message?.toLowerCase().includes('unauthorized')
+              ? 'Please sign in to create a Watch Party room.'
+              : 'Could not connect to Watch Party server.';
+            setError(msg);
+            resolve({ ok: false, error: msg });
+          };
+          const onConnect = () => {
+            socket.off('connect_error', onConnectError);
+            emitCreate();
+          };
+          socket.once('connect', onConnect);
+          socket.once('connect_error', onConnectError);
         }
       });
     },
-    [ensureSocket, getMemberName]
+    [ensureSocket, getMemberName, updateClockOffset]
   );
 
   const joinRoom = useCallback(
@@ -215,19 +398,21 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const socket = ensureSocket();
 
         const emitJoin = () => {
-          // Leave previous room if switching
           if (roomRef.current && roomRef.current.roomId !== normalizedId) {
-            socket.emit('leave_room', { roomId: roomRef.current.roomId });
+            socket.emit('leave_room', { roomId: roomRef.current.roomId, clientId: clientIdRef.current });
           }
 
+          const sentAt = Date.now();
           socket.emit(
             'join_room',
             {
               roomId: normalizedId,
+              clientId: clientIdRef.current,
               memberName: getMemberName(),
             },
             (res: { ok: boolean; room?: WatchPartyRoom; error?: string }) => {
               if (res?.ok && res.room) {
+                updateClockOffset(res.room.serverNow, Date.now() - sentAt);
                 setRoom(res.room);
                 setMessages(res.room.messages || []);
                 setSocketId(socket.id || null);
@@ -244,17 +429,30 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         if (socket.connected) {
           emitJoin();
         } else {
-          socket.once('connect', emitJoin);
+          const onConnectError = (err: Error) => {
+            socket.off('connect', onConnect);
+            const msg = err?.message?.toLowerCase().includes('unauthorized')
+              ? 'Please sign in to join a Watch Party room.'
+              : 'Could not connect to Watch Party server.';
+            setError(msg);
+            resolve({ ok: false, error: msg });
+          };
+          const onConnect = () => {
+            socket.off('connect_error', onConnectError);
+            emitJoin();
+          };
+          socket.once('connect', onConnect);
+          socket.once('connect_error', onConnectError);
         }
       });
     },
-    [ensureSocket, getMemberName]
+    [ensureSocket, getMemberName, updateClockOffset]
   );
 
   const leaveRoom = useCallback(() => {
     const current = roomRef.current;
     if (current && socketRef.current) {
-      socketRef.current.emit('leave_room', { roomId: current.roomId });
+      socketRef.current.emit('leave_room', { roomId: current.roomId, clientId: clientIdRef.current });
     }
     setRoom(null);
     setMessages([]);
@@ -264,9 +462,8 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const sendHostUpdate = useCallback((partialState: Partial<RoomMediaState>) => {
     const current = roomRef.current;
     const socket = socketRef.current;
-    if (!current || !socket || current.hostId !== socket.id) return;
+    if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
-    // Optimistic local state update
     setRoom((prev) => {
       if (!prev) return prev;
       return {
@@ -274,6 +471,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         state: {
           ...prev.state,
           ...partialState,
+          server: 'server2',
           updatedAt: Date.now(),
         },
       };
@@ -285,14 +483,43 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     });
   }, []);
 
-  const sendHostTime = useCallback((hostTime: number) => {
+  const sendHostPlayback = useCallback((action: HostPlaybackAction, time: number) => {
     const current = roomRef.current;
     const socket = socketRef.current;
-    if (!current || !socket || current.hostId !== socket.id) return;
+    if (!current || !socket || current.hostId !== clientIdRef.current) return;
+
+    const cleanTime = Math.max(0, Number(time) || 0);
+    const now = Date.now();
+
+    setRoom((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        state: {
+          ...prev.state,
+          hostTime: cleanTime,
+          playing: action === 'play' ? true : action === 'pause' ? false : prev.state.playing,
+          updatedAt: now,
+        },
+      };
+    });
+
+    socket.emit('host_playback', {
+      roomId: current.roomId,
+      action,
+      time: cleanTime,
+    });
+  }, []);
+
+  const sendHostTime = useCallback((hostTime: number, playing?: boolean) => {
+    const current = roomRef.current;
+    const socket = socketRef.current;
+    if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
     socket.emit('host_time', {
       roomId: current.roomId,
       hostTime: Math.max(0, Math.floor(hostTime)),
+      ...(typeof playing === 'boolean' ? { playing } : {}),
     });
   }, []);
 
@@ -323,7 +550,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setError(null);
   }, []);
 
-  const isHost = Boolean(room && socketId && room.hostId === socketId);
+  const isHost = Boolean(room && clientId && room.hostId === clientId);
 
   return (
     <WatchPartyContext.Provider
@@ -332,6 +559,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         messages,
         isHost,
         isConnected,
+        clientId,
         socketId,
         error,
         clearError: () => setError(null),
@@ -339,8 +567,13 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         joinRoom,
         leaveRoom,
         sendHostUpdate,
+        sendHostPlayback,
         sendHostTime,
         sendChatMessage,
+        subscribeHostPlayback,
+        subscribeHostTime,
+        getEstimatedServerNow,
+        getExpectedHostTime,
         isModalOpen,
         modalInitialMedia,
         onStartWatchingInRoom,

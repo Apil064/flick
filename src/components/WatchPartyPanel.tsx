@@ -18,7 +18,8 @@ import { useWatchParty, WatchPartyInitialMedia } from '../context/WatchPartyCont
 interface WatchPartyPanelProps {
   currentMedia: WatchPartyInitialMedia;
   ownTime: number;
-  onSyncToHost: (hostTime: number) => void;
+  isMemberDiverged?: boolean;
+  onSyncToHost: () => void;
   onClose: () => void;
   onLeaveRoom?: () => void;
 }
@@ -44,6 +45,7 @@ function extractRoomCode(input: string): string {
 export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
   currentMedia,
   ownTime,
+  isMemberDiverged = false,
   onSyncToHost,
   onClose,
   onLeaveRoom,
@@ -52,13 +54,14 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
     room,
     messages,
     isHost,
-    socketId,
+    clientId,
     error,
     clearError,
     createRoom,
     joinRoom,
     leaveRoom,
     sendChatMessage,
+    getExpectedHostTime,
   } = useWatchParty();
 
   const [joinCode, setJoinCode] = useState('');
@@ -66,11 +69,20 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
   const [copied, setCopied] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [showMembers, setShowMembers] = useState(true);
+  const [, setTick] = useState(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
+
+  useEffect(() => {
+    if (!room?.state.playing) return;
+    const interval = setInterval(() => {
+      setTick((t) => (t + 1) % 1000000);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [room?.state.playing]);
 
   const shareUrl = room ? `${window.location.origin}/room/${room.roomId}` : '';
 
@@ -119,7 +131,7 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
     if (onLeaveRoom) onLeaveRoom();
   };
 
-  const hostTime = room?.state.hostTime ?? 0;
+  const hostTime = room ? getExpectedHostTime(room.state) : 0;
   const driftSeconds = Math.round(hostTime - ownTime);
   const absDrift = Math.abs(driftSeconds);
 
@@ -256,24 +268,30 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
                     <Crown className="w-3.5 h-3.5 text-accent-red" />
                     You are the host
                   </span>
-                  <span>Broadcasting progress every 5s</span>
+                  <span>
+                    {room.state.playing ? 'Playing · Syncing every 5s' : 'Paused'}
+                  </span>
                 </div>
               ) : (
                 <div className="flex items-center justify-between gap-2 pt-0.5">
                   <span className="text-[11px] text-text-secondary tabular-nums">
-                    {absDrift <= 4
-                      ? 'In sync with host'
-                      : driftSeconds > 0
-                        ? `${absDrift}s behind host`
-                        : `${absDrift}s ahead of host`}
+                    {isMemberDiverged
+                      ? 'Manual playback · Out of sync'
+                      : absDrift <= 3
+                        ? room.state.playing
+                          ? 'In sync with host'
+                          : 'Paused with host'
+                        : driftSeconds > 0
+                          ? `${absDrift}s behind host`
+                          : `${absDrift}s ahead of host`}
                   </span>
                   <button
                     type="button"
-                    onClick={() => onSyncToHost(hostTime)}
+                    onClick={onSyncToHost}
                     className="px-3.5 py-1.5 bg-accent-red hover:bg-red-700 text-white text-xs font-bold rounded-full transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    Sync to host
+                    {isMemberDiverged ? 'Re-sync' : 'Sync to host'}
                   </button>
                 </div>
               )}
@@ -298,9 +316,9 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
                     className="flex items-center gap-1.5 text-xs text-text-secondary"
                   >
                     {member.isHost && <Crown className="w-3 h-3 text-accent-red shrink-0" />}
-                    <span className={member.id === socketId ? 'text-white font-semibold' : ''}>
+                    <span className={member.id === clientId ? 'text-white font-semibold' : ''}>
                       {member.name}
-                      {member.id === socketId ? ' (you)' : ''}
+                      {member.id === clientId ? ' (you)' : ''}
                     </span>
                   </div>
                 ))}
@@ -317,7 +335,7 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
             ) : (
               messages.map((msg) => {
                 const isSystem = msg.senderId === 'system';
-                const isMe = msg.senderId === socketId;
+                const isMe = msg.senderId === clientId;
                 if (isSystem) {
                   return (
                     <div key={msg.id} className="text-[11px] text-text-muted text-center py-0.5">

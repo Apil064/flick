@@ -1,3 +1,5 @@
+export const VIDCORE_ORIGIN = 'https://vidcore.io';
+
 export interface EmbedSource {
   id: 'server1' | 'server2';
   name: string;
@@ -18,17 +20,17 @@ export const embedService = {
   ): EmbedSource[] {
     const s = season ?? 1;
     const e = episode ?? 1;
-    const timeParams = startTime > 0 ? `&startAt=${startTime}&t=${startTime}&progress=${startTime}` : '';
+    const startAtParam = startTime > 0 ? `&startAt=${Math.floor(startTime)}` : '';
 
     // Server 1: EmbedMaster Player (embedmaster.link)
     const embedMasterUrl = type === 'movie'
       ? `https://embedmaster.link/movie/${tmdbId}`
       : `https://embedmaster.link/tv/${tmdbId}/${s}/${e}`;
 
-    // Server 2: Videasy Player
-    const videasyUrl = type === 'movie'
-      ? `https://player.videasy.net/movie/${tmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
-      : `https://player.videasy.net/tv/${tmdbId}/${s}/${e}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`;
+    // Server 2: VidCore Player
+    const vidcoreUrl = type === 'movie'
+      ? `${VIDCORE_ORIGIN}/movie/${tmdbId}?autoPlay=true&theme=E50914${startAtParam}`
+      : `${VIDCORE_ORIGIN}/tv/${tmdbId}/${s}/${e}?autoPlay=true&theme=E50914${startAtParam}`;
 
     return [
       {
@@ -41,10 +43,10 @@ export const embedService = {
       },
       {
         id: 'server2',
-        name: 'Server 2 (Videasy)',
+        name: 'Server 2 (VidCore)',
         shortName: 'Server 2',
-        provider: 'Videasy',
-        url: videasyUrl,
+        provider: 'VidCore',
+        url: vidcoreUrl,
         priority: 2
       }
     ];

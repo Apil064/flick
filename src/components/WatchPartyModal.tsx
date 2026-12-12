@@ -297,6 +297,10 @@ export const WatchPartyModal: React.FC = () => {
               </form>
             )}
 
+            <p className="text-xs text-text-secondary">
+              Watch Party uses the VidCore player so everyone stays in sync.
+            </p>
+
             <div className="pt-3 border-t border-white/5 flex items-start gap-2.5 text-xs text-text-secondary leading-relaxed">
               <Info className="w-4 h-4 text-accent-red shrink-0 mt-0.5" />
               <p>

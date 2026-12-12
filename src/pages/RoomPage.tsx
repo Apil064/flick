@@ -9,7 +9,7 @@ export const RoomPage: React.FC = () => {
   const { roomId } = useParams<{ roomId: string }>();
   const navigate = useNavigate();
   const { isLoaded } = useUser();
-  const { room, joinRoom, leaveRoom } = useWatchParty();
+  const { room, joinRoom, leaveRoom, getExpectedHostTime } = useWatchParty();
 
   const normalizedId = (roomId || '').trim().toUpperCase();
   const [status, setStatus] = useState<'joining' | 'ready' | 'error'>('joining');
@@ -28,7 +28,7 @@ export const RoomPage: React.FC = () => {
 
     // Already connected to this room (e.g. host or just joined)
     if (room && room.roomId === normalizedId) {
-      setInitialStartTime((prev) => (prev > 0 ? prev : room.state.hostTime || 0));
+      setInitialStartTime((prev) => (prev > 0 ? prev : Math.floor(getExpectedHostTime(room.state))));
       setStatus('ready');
       return;
     }
@@ -41,14 +41,14 @@ export const RoomPage: React.FC = () => {
 
     joinRoom(normalizedId).then((res) => {
       if (res.ok && res.room) {
-        setInitialStartTime(res.room.state.hostTime || 0);
+        setInitialStartTime(Math.floor(getExpectedHostTime(res.room.state)));
         setStatus('ready');
       } else {
         setStatus('error');
         setErrorText(res.error || `Room "${normalizedId}" was not found or has ended.`);
       }
     });
-  }, [isLoaded, normalizedId, room?.roomId, joinRoom]);
+  }, [isLoaded, normalizedId, room?.roomId, joinRoom, getExpectedHostTime]);
 
   const handleTryAnotherCode = (e: React.FormEvent) => {
     e.preventDefault();

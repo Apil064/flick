@@ -1,3 +1,5 @@
+export type HostPlaybackAction = 'play' | 'pause' | 'seek';
+
 export interface RoomMediaState {
   tmdbId: string;
   type: 'movie' | 'tv';
@@ -8,7 +10,23 @@ export interface RoomMediaState {
   posterPath?: string;
   backdropPath?: string;
   hostTime: number;
+  playing: boolean;
   updatedAt: number;
+}
+
+export interface HostPlaybackEvent {
+  action: HostPlaybackAction;
+  time: number;
+  playing: boolean;
+  updatedAt: number;
+  serverNow: number;
+}
+
+export interface HostTimePayload {
+  hostTime: number;
+  playing: boolean;
+  updatedAt: number;
+  serverNow: number;
 }
 
 export interface RoomMember {
@@ -32,4 +50,5 @@ export interface WatchPartyRoom {
   members: RoomMember[];
   state: RoomMediaState;
   messages: ChatMessage[];
+  serverNow?: number;
 }

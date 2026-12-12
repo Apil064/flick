@@ -8,7 +8,8 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import dotenv from "dotenv";
 import { fileURLToPath } from "url";
-import type { WatchPartyRoom, RoomMediaState, ChatMessage } from "./src/types/watchParty";
+import { clerkClient } from "@clerk/clerk-sdk-node";
+import type { WatchPartyRoom, RoomMediaState, ChatMessage, HostPlaybackAction } from "./src/types/watchParty";
 
 // Routes
 import movieRoutes from "./src/routes/movies";
@@ -39,32 +40,155 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const PORT = 3000;
 
+  const rawAppUrl = process.env.APP_URL?.trim();
+  let appOrigin: string | null = null;
+  if (rawAppUrl) {
+    try {
+      appOrigin = new URL(rawAppUrl).origin;
+    } catch {
+      appOrigin = null;
+    }
+  }
+  const allowedOrigins = Array.from(
+    new Set(
+      [
+        appOrigin,
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+      ].filter((v): v is string => Boolean(v))
+    )
+  );
+
   // Socket.IO for Watch Party rooms
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: "*",
+      origin: allowedOrigins,
       methods: ["GET", "POST"],
+      credentials: true,
     },
   });
 
-  const rooms = new Map<string, WatchPartyRoom>();
+  // Verify Clerk session token on every WebSocket handshake
+  io.use(async (socket, next) => {
+    try {
+      const token = socket.handshake.auth?.token;
+      if (!token || typeof token !== "string") {
+        return next(new Error("Unauthorized: missing Clerk session token"));
+      }
+      const verified = await clerkClient.verifyToken(token);
+      const userId = verified?.sub;
+      if (!userId) {
+        return next(new Error("Unauthorized: invalid Clerk session token"));
+      }
 
-  const removeMemberFromRoom = (socketId: string, roomId: string) => {
+      let verifiedName = "Member";
+      try {
+        const user = await clerkClient.users.getUser(userId);
+        const full = [user.firstName, user.lastName].filter(Boolean).join(" ").trim();
+        verifiedName =
+          full ||
+          user.username ||
+          user.emailAddresses?.[0]?.emailAddress?.split("@")[0] ||
+          "Member";
+      } catch {
+        verifiedName = "Member";
+      }
+
+      socket.data.userId = userId;
+      socket.data.clientId = userId;
+      socket.data.memberName = verifiedName.slice(0, 40) || "Member";
+      next();
+    } catch {
+      next(new Error("Unauthorized: Clerk session verification failed"));
+    }
+  });
+
+  const rooms = new Map<string, WatchPartyRoom>();
+  // roomId -> clientId -> Set<socket.id>
+  const roomClientSockets = new Map<string, Map<string, Set<string>>>();
+  // `${roomId}:${clientId}` -> timeout
+  const disconnectTimers = new Map<string, NodeJS.Timeout>();
+  // roomId -> timeout
+  const emptyRoomTimers = new Map<string, NodeJS.Timeout>();
+
+  const GRACE_PERIOD_MS = 60_000;
+
+  const clearDisconnectTimer = (roomId: string, clientId: string) => {
+    const key = `${roomId}:${clientId}`;
+    const timer = disconnectTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      disconnectTimers.delete(key);
+    }
+  };
+
+  const clearEmptyRoomTimer = (roomId: string) => {
+    const timer = emptyRoomTimers.get(roomId);
+    if (timer) {
+      clearTimeout(timer);
+      emptyRoomTimers.delete(roomId);
+    }
+  };
+
+  const trackClientSocket = (roomId: string, clientId: string, socketId: string) => {
+    let clientMap = roomClientSockets.get(roomId);
+    if (!clientMap) {
+      clientMap = new Map<string, Set<string>>();
+      roomClientSockets.set(roomId, clientMap);
+    }
+    let sockets = clientMap.get(clientId);
+    if (!sockets) {
+      sockets = new Set<string>();
+      clientMap.set(clientId, sockets);
+    }
+    sockets.add(socketId);
+  };
+
+  const untrackClientSocket = (roomId: string, clientId: string, socketId: string): number => {
+    const clientMap = roomClientSockets.get(roomId);
+    if (!clientMap) return 0;
+    const sockets = clientMap.get(clientId);
+    if (!sockets) return 0;
+    sockets.delete(socketId);
+    if (sockets.size === 0) {
+      clientMap.delete(clientId);
+      return 0;
+    }
+    return sockets.size;
+  };
+
+  const scheduleEmptyRoomDeletion = (roomId: string) => {
+    clearEmptyRoomTimer(roomId);
+    const timer = setTimeout(() => {
+      emptyRoomTimers.delete(roomId);
+      const room = rooms.get(roomId);
+      if (room && room.members.length === 0) {
+        rooms.delete(roomId);
+        roomClientSockets.delete(roomId);
+      }
+    }, GRACE_PERIOD_MS);
+    emptyRoomTimers.set(roomId, timer);
+  };
+
+  const removeMemberFromRoom = (clientId: string, roomId: string) => {
+    clearDisconnectTimer(roomId, clientId);
     const room = rooms.get(roomId);
     if (!room) return;
 
-    const index = room.members.findIndex((m) => m.id === socketId);
+    const index = room.members.findIndex((m) => m.id === clientId);
     if (index === -1) return;
 
     const [removed] = room.members.splice(index, 1);
 
     if (room.members.length === 0) {
-      rooms.delete(roomId);
+      io.to(roomId).emit("room_state", { ...room, serverNow: Date.now() });
+      scheduleEmptyRoomDeletion(roomId);
       return;
     }
 
     // Transfer host if the host left
-    if (room.hostId === socketId) {
+    const hostTransferred = room.hostId === clientId;
+    if (hostTransferred) {
       room.members[0].isHost = true;
       room.hostId = room.members[0].id;
     }
@@ -73,175 +197,270 @@ async function startServer() {
       id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       senderId: "system",
       senderName: "Watch Party",
-      text: `${removed.name} left the party${room.hostId === room.members[0]?.id && removed.isHost ? `. ${room.members[0].name} is now host` : ""}.`,
+      text: `${removed.name} left the party${hostTransferred ? `. ${room.members[0].name} is now host` : ""}.`,
       timestamp: Date.now(),
     };
     room.messages.push(systemMsg);
     if (room.messages.length > 100) room.messages.shift();
 
-    io.to(roomId).emit("room_state", room);
+    io.to(roomId).emit("room_state", { ...room, serverNow: Date.now() });
     io.to(roomId).emit("chat_message", systemMsg);
   };
 
+  const chatTimestampsBySocket = new Map<string, number[]>();
+  const CHAT_RATE_LIMIT_MAX = 5;
+  const CHAT_RATE_LIMIT_WINDOW_MS = 5_000;
+
   io.on("connection", (socket) => {
-    socket.on("create_room", (payload: { memberName?: string; state?: Partial<RoomMediaState> }, callback) => {
-      try {
-        const roomId = generateRoomId(rooms);
-        const memberName = (payload?.memberName || "Host").trim().slice(0, 40) || "Host";
-        const initialState: RoomMediaState = {
-          tmdbId: String(payload?.state?.tmdbId || ""),
-          type: payload?.state?.type === "tv" ? "tv" : "movie",
-          season: Number(payload?.state?.season) || 1,
-          episode: Number(payload?.state?.episode) || 1,
-          server: payload?.state?.server === "server2" ? "server2" : "server1",
-          title: String(payload?.state?.title || "Untitled"),
-          posterPath: payload?.state?.posterPath,
-          backdropPath: payload?.state?.backdropPath,
-          hostTime: Math.max(0, Number(payload?.state?.hostTime) || 0),
-          updatedAt: Date.now(),
-        };
+    socket.on(
+      "create_room",
+      (payload: { clientId?: string; memberName?: string; state?: Partial<RoomMediaState> }, callback) => {
+        try {
+          const roomId = generateRoomId(rooms);
+          const clientId = String(socket.data.clientId || socket.data.userId || "");
+          const memberName = String(socket.data.memberName || "Host").trim().slice(0, 40) || "Host";
+          const now = Date.now();
+          const initialState: RoomMediaState = {
+            tmdbId: String(payload?.state?.tmdbId || ""),
+            type: payload?.state?.type === "tv" ? "tv" : "movie",
+            season: Number(payload?.state?.season) || 1,
+            episode: Number(payload?.state?.episode) || 1,
+            server: "server2",
+            title: String(payload?.state?.title || "Untitled"),
+            posterPath: payload?.state?.posterPath,
+            backdropPath: payload?.state?.backdropPath,
+            hostTime: Math.max(0, Number(payload?.state?.hostTime) || 0),
+            playing: Boolean(payload?.state?.playing),
+            updatedAt: now,
+          };
 
-        const room: WatchPartyRoom = {
-          roomId,
-          hostId: socket.id,
-          members: [
-            {
-              id: socket.id,
-              name: memberName,
-              isHost: true,
-              joinedAt: Date.now(),
-            },
-          ],
-          state: initialState,
-          messages: [
-            {
-              id: `sys-${Date.now()}`,
-              senderId: "system",
-              senderName: "Watch Party",
-              text: `${memberName} created room ${roomId}.`,
-              timestamp: Date.now(),
-            },
-          ],
-        };
+          const room: WatchPartyRoom = {
+            roomId,
+            hostId: clientId,
+            members: [
+              {
+                id: clientId,
+                name: memberName,
+                isHost: true,
+                joinedAt: now,
+              },
+            ],
+            state: initialState,
+            messages: [
+              {
+                id: `sys-${now}`,
+                senderId: "system",
+                senderName: "Watch Party",
+                text: `${memberName} created room ${roomId}.`,
+                timestamp: now,
+              },
+            ],
+          };
 
-        rooms.set(roomId, room);
-        socket.join(roomId);
-        socket.emit("room_state", room);
+          rooms.set(roomId, room);
+          trackClientSocket(roomId, clientId, socket.id);
+          socket.join(roomId);
+          const roomPayload = { ...room, serverNow: Date.now() };
+          socket.emit("room_state", roomPayload);
+
+          if (typeof callback === "function") {
+            callback({ ok: true, room: roomPayload });
+          }
+        } catch (err) {
+          if (typeof callback === "function") {
+            callback({ ok: false, error: "Failed to create room" });
+          }
+        }
+      }
+    );
+
+    socket.on(
+      "join_room",
+      (payload: { roomId?: string; clientId?: string; memberName?: string }, callback) => {
+        const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
+        const room = rooms.get(normalizedId);
+
+        if (!room) {
+          if (typeof callback === "function") {
+            callback({ ok: false, error: `Room "${normalizedId || "unknown"}" not found or has ended.` });
+          }
+          return;
+        }
+
+        const clientId = String(socket.data.clientId || socket.data.userId || "");
+        if (!clientId) {
+          if (typeof callback === "function") {
+            callback({ ok: false, error: "Unauthorized" });
+          }
+          return;
+        }
+
+        clearEmptyRoomTimer(normalizedId);
+        clearDisconnectTimer(normalizedId, clientId);
+        trackClientSocket(normalizedId, clientId, socket.id);
+
+        const memberName = String(socket.data.memberName || "Member").trim().slice(0, 40) || "Member";
+        const existingMember = room.members.find((m) => m.id === clientId);
+
+        if (!existingMember) {
+          const shouldBeHost = room.members.length === 0 || room.hostId === clientId;
+          if (shouldBeHost) {
+            room.hostId = clientId;
+          }
+
+          room.members.push({
+            id: clientId,
+            name: memberName,
+            isHost: shouldBeHost,
+            joinedAt: Date.now(),
+          });
+
+          const systemMsg: ChatMessage = {
+            id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            senderId: "system",
+            senderName: "Watch Party",
+            text: `${memberName} joined the party.`,
+            timestamp: Date.now(),
+          };
+          room.messages.push(systemMsg);
+          if (room.messages.length > 100) room.messages.shift();
+          io.to(normalizedId).emit("chat_message", systemMsg);
+        } else {
+          existingMember.name = memberName;
+          existingMember.isHost = room.hostId === clientId;
+        }
+
+        socket.join(normalizedId);
+        const roomPayload = { ...room, serverNow: Date.now() };
+        io.to(normalizedId).emit("room_state", roomPayload);
 
         if (typeof callback === "function") {
-          callback({ ok: true, room });
-        }
-      } catch (err) {
-        if (typeof callback === "function") {
-          callback({ ok: false, error: "Failed to create room" });
+          callback({ ok: true, room: roomPayload });
         }
       }
-    });
+    );
 
-    socket.on("join_room", (payload: { roomId?: string; memberName?: string }, callback) => {
-      const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
-      const room = rooms.get(normalizedId);
-
-      if (!room) {
-        if (typeof callback === "function") {
-          callback({ ok: false, error: `Room "${normalizedId || "unknown"}" not found or has ended.` });
-        }
-        return;
-      }
-
-      const memberName = (payload?.memberName || "Guest").trim().slice(0, 40) || "Guest";
-      const existingMember = room.members.find((m) => m.id === socket.id);
-
-      if (!existingMember) {
-        room.members.push({
-          id: socket.id,
-          name: memberName,
-          isHost: room.hostId === socket.id,
-          joinedAt: Date.now(),
-        });
-
-        const systemMsg: ChatMessage = {
-          id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          senderId: "system",
-          senderName: "Watch Party",
-          text: `${memberName} joined the party.`,
-          timestamp: Date.now(),
-        };
-        room.messages.push(systemMsg);
-        if (room.messages.length > 100) room.messages.shift();
-        io.to(normalizedId).emit("chat_message", systemMsg);
-      } else {
-        existingMember.name = memberName;
-      }
-
-      socket.join(normalizedId);
-      io.to(normalizedId).emit("room_state", room);
-
-      if (typeof callback === "function") {
-        callback({ ok: true, room });
-      }
-    });
-
-    socket.on("leave_room", (payload: { roomId?: string }) => {
+    socket.on("leave_room", (payload: { roomId?: string; clientId?: string }) => {
       const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
       if (!normalizedId) return;
+      const clientId = String(socket.data.clientId || payload?.clientId || "").trim();
       socket.leave(normalizedId);
-      removeMemberFromRoom(socket.id, normalizedId);
+      if (!clientId) return;
+      untrackClientSocket(normalizedId, clientId, socket.id);
+      removeMemberFromRoom(clientId, normalizedId);
     });
 
     socket.on("host_update", (payload: { roomId?: string; state?: Partial<RoomMediaState> }) => {
       const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
       const room = rooms.get(normalizedId);
-      if (!room || room.hostId !== socket.id || !payload?.state) return;
+      const clientId = String(socket.data.clientId || "");
+      if (!room || !clientId || room.hostId !== clientId || !payload?.state) return;
 
       const s = payload.state;
+      const now = Date.now();
       room.state = {
         ...room.state,
         ...(s.tmdbId !== undefined ? { tmdbId: String(s.tmdbId) } : {}),
         ...(s.type !== undefined ? { type: s.type === "tv" ? "tv" : "movie" } : {}),
         ...(s.season !== undefined ? { season: Number(s.season) || 1 } : {}),
         ...(s.episode !== undefined ? { episode: Number(s.episode) || 1 } : {}),
-        ...(s.server !== undefined ? { server: s.server === "server2" ? "server2" : "server1" } : {}),
+        server: "server2",
         ...(s.title !== undefined ? { title: String(s.title) } : {}),
         ...(s.posterPath !== undefined ? { posterPath: s.posterPath } : {}),
         ...(s.backdropPath !== undefined ? { backdropPath: s.backdropPath } : {}),
         ...(s.hostTime !== undefined ? { hostTime: Math.max(0, Number(s.hostTime) || 0) } : {}),
-        updatedAt: Date.now(),
+        ...(s.playing !== undefined ? { playing: Boolean(s.playing) } : {}),
+        updatedAt: now,
       };
 
-      socket.to(normalizedId).emit("host_update", room.state);
-      io.to(normalizedId).emit("room_state", room);
+      const roomPayload = { ...room, serverNow: now };
+      socket.to(normalizedId).emit("host_update", { ...room.state, serverNow: now });
+      io.to(normalizedId).emit("room_state", roomPayload);
     });
 
-    socket.on("host_time", (payload: { roomId?: string; hostTime?: number }) => {
+    socket.on(
+      "host_playback",
+      (payload: { roomId?: string; action?: HostPlaybackAction; time?: number }) => {
+        const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
+        const room = rooms.get(normalizedId);
+        const clientId = String(socket.data.clientId || "");
+        if (!room || !clientId || room.hostId !== clientId) return;
+
+        const action = payload?.action;
+        if (action !== "play" && action !== "pause" && action !== "seek") return;
+
+        const time = Math.max(0, Number(payload?.time) || 0);
+        const now = Date.now();
+
+        room.state.hostTime = time;
+        room.state.updatedAt = now;
+        if (action === "play") {
+          room.state.playing = true;
+        } else if (action === "pause") {
+          room.state.playing = false;
+        }
+
+        socket.to(normalizedId).emit("host_playback", {
+          action,
+          time,
+          playing: room.state.playing,
+          updatedAt: room.state.updatedAt,
+          serverNow: now,
+        });
+      }
+    );
+
+    socket.on("host_time", (payload: { roomId?: string; hostTime?: number; playing?: boolean }) => {
       const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
       const room = rooms.get(normalizedId);
-      if (!room || room.hostId !== socket.id) return;
+      const clientId = String(socket.data.clientId || "");
+      if (!room || !clientId || room.hostId !== clientId) return;
 
       const hostTime = Math.max(0, Number(payload?.hostTime) || 0);
+      const now = Date.now();
       room.state.hostTime = hostTime;
-      room.state.updatedAt = Date.now();
+      if (typeof payload?.playing === "boolean") {
+        room.state.playing = payload.playing;
+      }
+      room.state.updatedAt = now;
 
       io.to(normalizedId).emit("host_time", {
         hostTime: room.state.hostTime,
+        playing: room.state.playing,
         updatedAt: room.state.updatedAt,
+        serverNow: now,
       });
     });
 
     socket.on("chat_message", (payload: { roomId?: string; text?: string }) => {
       const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
       const room = rooms.get(normalizedId);
-      if (!room) return;
+      const clientId = String(socket.data.clientId || "");
+      if (!room || !clientId) return;
+
+      const now = Date.now();
+      const recent = (chatTimestampsBySocket.get(socket.id) || []).filter(
+        (ts) => now - ts < CHAT_RATE_LIMIT_WINDOW_MS
+      );
+      if (recent.length >= CHAT_RATE_LIMIT_MAX) {
+        chatTimestampsBySocket.set(socket.id, recent);
+        socket.emit("chat_rate_limited", {
+          error: "Too many messages. Limit is 5 messages per 5 seconds.",
+        });
+        return;
+      }
+      recent.push(now);
+      chatTimestampsBySocket.set(socket.id, recent);
 
       const text = String(payload?.text || "").trim().slice(0, 500);
       if (!text) return;
 
-      const member = room.members.find((m) => m.id === socket.id);
+      const member = room.members.find((m) => m.id === clientId);
       if (!member) return;
 
       const message: ChatMessage = {
         id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        senderId: socket.id,
+        senderId: clientId,
         senderName: member.name,
         text,
         timestamp: Date.now(),
@@ -254,9 +473,20 @@ async function startServer() {
     });
 
     socket.on("disconnecting", () => {
+      chatTimestampsBySocket.delete(socket.id);
+      const clientId = String(socket.data.clientId || "");
+      if (!clientId) return;
+
       for (const roomId of socket.rooms) {
-        if (roomId !== socket.id) {
-          removeMemberFromRoom(socket.id, roomId);
+        if (roomId === socket.id) continue;
+        const remainingSockets = untrackClientSocket(roomId, clientId, socket.id);
+        if (remainingSockets === 0) {
+          clearDisconnectTimer(roomId, clientId);
+          const timer = setTimeout(() => {
+            disconnectTimers.delete(`${roomId}:${clientId}`);
+            removeMemberFromRoom(clientId, roomId);
+          }, GRACE_PERIOD_MS);
+          disconnectTimers.set(`${roomId}:${clientId}`, timer);
         }
       }
     });
@@ -269,7 +499,10 @@ async function startServer() {
   app.use(helmet({
     contentSecurityPolicy: false, // Disable for development to allow Vite & Embeds
   }));
-  app.use(cors());
+  app.use(cors({
+    origin: allowedOrigins,
+    credentials: true,
+  }));
   app.use(express.json());
   
   // Health Check - BEFORE auth middleware

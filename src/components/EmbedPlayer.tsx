@@ -1,9 +1,63 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server, Users } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server, Users, RefreshCw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useTVSeason, useSaveProgress } from '../hooks/useMovies';
 import { useWatchParty } from '../context/WatchPartyContext';
 import { WatchPartyPanel } from './WatchPartyPanel';
+
+const VIDCORE_ORIGIN = 'https://vidcore.io';
+
+interface ParsedVidCoreEvent {
+  name: string;
+  currentTime?: number;
+  duration?: number;
+  playing?: boolean;
+}
+
+function formatSeconds(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function parseVidCoreMessage(msg: any): ParsedVidCoreEvent | null {
+  if (!msg || typeof msg !== 'object') return null;
+
+  if (msg.type === 'PLAYER_EVENT' && msg.data && typeof msg.data === 'object') {
+    const name = typeof msg.data.event === 'string' ? msg.data.event : '';
+    if (!name) return null;
+    return {
+      name,
+      currentTime: typeof msg.data.currentTime === 'number' ? msg.data.currentTime : undefined,
+      duration: typeof msg.data.duration === 'number' ? msg.data.duration : undefined,
+      playing:
+        typeof msg.data.playing === 'boolean'
+          ? msg.data.playing
+          : typeof msg.data.paused === 'boolean'
+            ? !msg.data.paused
+            : undefined,
+    };
+  }
+
+  if (
+    typeof msg.type === 'string' &&
+    ['timeupdate', 'play', 'pause', 'seeked', 'ended'].includes(msg.type)
+  ) {
+    const data = msg.data && typeof msg.data === 'object' ? msg.data : {};
+    return {
+      name: msg.type,
+      currentTime: typeof data.currentTime === 'number' ? data.currentTime : undefined,
+      duration: typeof data.duration === 'number' ? data.duration : undefined,
+    };
+  }
+
+  return null;
+}
 
 interface EmbedPlayerProps {
   tmdbId: string;
@@ -32,17 +86,33 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   initialShowWatchParty = false,
   onLeaveRoom,
 }) => {
-  const { room, isHost, sendHostUpdate, sendHostTime } = useWatchParty();
+  const {
+    room,
+    isHost,
+    sendHostUpdate,
+    sendHostPlayback,
+    sendHostTime,
+    subscribeHostPlayback,
+    subscribeHostTime,
+    getExpectedHostTime,
+  } = useWatchParty();
 
   const useRoomDefaults = Boolean(room && (!tmdbId || room.state.tmdbId === tmdbId));
   const [currentSeason, setCurrentSeason] = useState(useRoomDefaults ? (room?.state.season || season) : season);
   const [currentEpisode, setCurrentEpisode] = useState(useRoomDefaults ? (room?.state.episode || episode) : episode);
-  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>(room?.state.server || 'server1');
+  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2'>(room ? 'server2' : 'server1');
   const [showEpisodeList, setShowEpisodeList] = useState(false);
   const [showWatchParty, setShowWatchParty] = useState(initialShowWatchParty);
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [autoNext, setAutoNext] = useState(true);
-  const [syncStartTime, setSyncStartTime] = useState<number | null>(null);
+  const [hasJoinedPlayback, setHasJoinedPlayback] = useState<boolean>(() => !room || isHost);
+  const [isMemberDiverged, setIsMemberDiverged] = useState<boolean>(false);
+  const [syncStartTime, setSyncStartTime] = useState<number | null>(() => {
+    if (room && !isHost) {
+      return Math.floor(getExpectedHostTime(room.state));
+    }
+    return null;
+  });
   const [syncNonce, setSyncNonce] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -59,11 +129,54 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const lastResetRef = useRef<number>(0);
 
   const inRoom = Boolean(room);
+  const isNonHostMember = Boolean(inRoom && !isHost);
   const activeTmdbId = inRoom && room?.state.tmdbId ? room.state.tmdbId : tmdbId;
   const activeType = inRoom && room?.state.type ? room.state.type : type;
   const activeTitle = inRoom && room?.state.title ? room.state.title : title;
   const activePosterPath = inRoom && room?.state.posterPath !== undefined ? room.state.posterPath : posterPath;
   const activeBackdropPath = inRoom && room?.state.backdropPath !== undefined ? room.state.backdropPath : backdropPath;
+
+  const roomRef = useRef(room);
+  const isHostRef = useRef(isHost);
+  const selectedServerRef = useRef(selectedServer);
+  const isHostPlayingRef = useRef<boolean>(false);
+  const hasJoinedPlaybackRef = useRef<boolean>(hasJoinedPlayback);
+  const isMemberDivergedRef = useRef<boolean>(isMemberDiverged);
+  const suppressMemberDivergeUntilRef = useRef<number>(Date.now() + 2500);
+
+  useEffect(() => {
+    roomRef.current = room;
+  }, [room]);
+
+  useEffect(() => {
+    isHostRef.current = isHost;
+  }, [isHost]);
+
+  useEffect(() => {
+    selectedServerRef.current = selectedServer;
+  }, [selectedServer]);
+
+  useEffect(() => {
+    hasJoinedPlaybackRef.current = hasJoinedPlayback;
+  }, [hasJoinedPlayback]);
+
+  useEffect(() => {
+    isMemberDivergedRef.current = isMemberDiverged;
+  }, [isMemberDiverged]);
+
+  const sendVidCoreCommand = useCallback(
+    (msg: { command: 'play' | 'pause' | 'getStatus' } | { command: 'seek'; time: number }) => {
+      if (selectedServerRef.current !== 'server2') return;
+      const win = iframeRef.current?.contentWindow;
+      if (!win) return;
+      const payload =
+        msg.command === 'seek'
+          ? { command: 'seek', time: Math.max(0, Number(msg.time) || 0) }
+          : msg;
+      win.postMessage(payload, VIDCORE_ORIGIN);
+    },
+    []
+  );
 
   useEffect(() => {
     showEpisodeListRef.current = showEpisodeList;
@@ -224,9 +337,74 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     }
   }, [tmdbId, type, season, episode]);
 
+  const wasInRoomRef = useRef<boolean>(Boolean(room));
+  const prevRoomMediaKeyRef = useRef<string | null>(
+    room ? `${room.state.tmdbId}-${room.state.type}-${room.state.season}-${room.state.episode}` : null
+  );
+
+  // Switch to VidCore (server2) when entering a Watch Party room, and back to EmbedMaster (server1) on leave
+  useEffect(() => {
+    const isInRoomNow = Boolean(room);
+    if (isInRoomNow && !wasInRoomRef.current && room) {
+      if (isHost) {
+        setHasJoinedPlayback(true);
+        setIsMemberDiverged(false);
+        if (selectedServer === 'server1') {
+          const resumeTime = progressRef.current > 0 ? progressRef.current : startTime;
+          if (resumeTime > 0) {
+            setSyncStartTime(Math.floor(resumeTime));
+            setSyncNonce((n) => n + 1);
+          } else {
+            setSyncStartTime(null);
+          }
+          isHostPlayingRef.current = false;
+        }
+      } else {
+        const expected = Math.floor(getExpectedHostTime(room.state));
+        setHasJoinedPlayback(false);
+        setIsMemberDiverged(false);
+        setSyncStartTime(expected);
+        setSyncNonce((n) => n + 1);
+        progressRef.current = expected;
+        setLocalProgress(expected);
+        suppressMemberDivergeUntilRef.current = Date.now() + 2500;
+      }
+      setSelectedServer('server2');
+    } else if (!isInRoomNow && wasInRoomRef.current) {
+      setSelectedServer('server1');
+      setSyncStartTime(null);
+      setHasJoinedPlayback(true);
+      setIsMemberDiverged(false);
+      isHostPlayingRef.current = false;
+    } else if (isInRoomNow && selectedServer !== 'server2') {
+      setSelectedServer('server2');
+    }
+    wasInRoomRef.current = isInRoomNow;
+  }, [room, isHost, selectedServer, startTime, getExpectedHostTime]);
+
+  // Clear member lock overlays if host role transfers to this user
+  useEffect(() => {
+    if (room && isHost) {
+      setHasJoinedPlayback(true);
+      setIsMemberDiverged(false);
+      if (room.state.playing) {
+        isHostPlayingRef.current = true;
+      }
+    }
+  }, [room?.roomId, isHost]);
+
   // Sync member's player to host's state updates (movie / episode / server)
   useEffect(() => {
-    if (!room || isHost) return;
+    if (!room || isHost) {
+      prevRoomMediaKeyRef.current = room
+        ? `${room.state.tmdbId}-${room.state.type}-${room.state.season}-${room.state.episode}`
+        : null;
+      return;
+    }
+    const nextMediaKey = `${room.state.tmdbId}-${room.state.type}-${room.state.season}-${room.state.episode}`;
+    const mediaChanged = prevRoomMediaKeyRef.current !== null && prevRoomMediaKeyRef.current !== nextMediaKey;
+    prevRoomMediaKeyRef.current = nextMediaKey;
+
     if (room.state.season && room.state.season !== currentSeason) {
       setCurrentSeason(room.state.season);
     }
@@ -236,6 +414,15 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     if (room.state.server && room.state.server !== selectedServer) {
       setSelectedServer(room.state.server);
     }
+    if (mediaChanged) {
+      const expected = Math.floor(getExpectedHostTime(room.state));
+      setSyncStartTime(expected);
+      setSyncNonce((n) => n + 1);
+      progressRef.current = expected;
+      setLocalProgress(expected);
+      setIsMemberDiverged(false);
+      suppressMemberDivergeUntilRef.current = Date.now() + 2500;
+    }
   }, [
     room?.state.tmdbId,
     room?.state.type,
@@ -243,19 +430,74 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     room?.state.episode,
     room?.state.server,
     isHost,
+    getExpectedHostTime,
   ]);
 
-  // Host emits current progress (from postMessage progressRef) every 5 seconds
+  // Host emits host_time every 5 seconds while playing
   useEffect(() => {
     if (!room || !isHost) return;
-    sendHostTime(progressRef.current);
+    if (isHostPlayingRef.current && selectedServerRef.current === 'server2') {
+      sendHostTime(progressRef.current, true);
+    }
     const interval = setInterval(() => {
-      sendHostTime(progressRef.current);
+      if (isHostPlayingRef.current && selectedServerRef.current === 'server2') {
+        sendHostTime(progressRef.current, true);
+      }
     }, 5000);
     return () => clearInterval(interval);
   }, [room?.roomId, isHost, sendHostTime]);
 
+  // Member: subscribe to host_playback (play / pause / seek)
+  useEffect(() => {
+    return subscribeHostPlayback((event) => {
+      if (!roomRef.current || isHostRef.current || selectedServerRef.current !== 'server2') return;
+      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current) return;
+
+      suppressMemberDivergeUntilRef.current = Date.now() + 2000;
+      if (event.action === 'play') {
+        const targetTime = Math.max(0, event.time + event.estimatedDelaySec);
+        sendVidCoreCommand({ command: 'seek', time: targetTime });
+        sendVidCoreCommand({ command: 'play' });
+        progressRef.current = targetTime;
+        setLocalProgress(targetTime);
+      } else if (event.action === 'pause') {
+        sendVidCoreCommand({ command: 'pause' });
+        sendVidCoreCommand({ command: 'seek', time: event.time });
+        progressRef.current = event.time;
+        setLocalProgress(event.time);
+      } else if (event.action === 'seek') {
+        sendVidCoreCommand({ command: 'seek', time: event.time });
+        progressRef.current = event.time;
+        setLocalProgress(event.time);
+      }
+    });
+  }, [subscribeHostPlayback, sendVidCoreCommand]);
+
+  // Member: drift correction on host_time updates (> 3 seconds behind/ahead while playing)
+  useEffect(() => {
+    return subscribeHostTime((payload) => {
+      if (!roomRef.current || isHostRef.current || selectedServerRef.current !== 'server2') return;
+      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current) return;
+      if (!payload.playing) return;
+      if (Date.now() <= suppressMemberDivergeUntilRef.current) return;
+
+      const expectedTime = getExpectedHostTime({
+        ...roomRef.current.state,
+        hostTime: payload.hostTime,
+        playing: payload.playing,
+        updatedAt: payload.updatedAt,
+      });
+      if (Math.abs(progressRef.current - expectedTime) > 3) {
+        suppressMemberDivergeUntilRef.current = Date.now() + 2500;
+        sendVidCoreCommand({ command: 'seek', time: expectedTime });
+        progressRef.current = expectedTime;
+        setLocalProgress(expectedTime);
+      }
+    });
+  }, [subscribeHostTime, getExpectedHostTime, sendVidCoreCommand]);
+
   const handleEpisodeChange = (s: number, e: number) => {
+    if (roomRef.current && !isHostRef.current) return;
     const duration = localDuration || (details?.episode_run_time?.[0] || 45) * 60;
     
     saveProgress({
@@ -275,12 +517,14 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     setSyncStartTime(null);
     setLocalProgress(0);
     progressRef.current = 0;
+    isHostPlayingRef.current = false;
 
     if (room && isHost) {
       sendHostUpdate({
         season: s,
         episode: e,
         hostTime: 0,
+        playing: false,
       });
     }
 
@@ -288,23 +532,51 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   };
 
   const handleServerChange = (server: 'server1' | 'server2') => {
+    if (room && server === 'server1') return;
     setSelectedServer(server);
     setSyncStartTime(null);
     resetHideTimer();
     if (room && isHost) {
       sendHostUpdate({
-        server,
+        server: 'server2',
         hostTime: progressRef.current,
       });
     }
   };
 
-  const handleSyncToHost = (hostTime: number) => {
-    const target = Math.max(0, Math.floor(hostTime));
-    setSyncStartTime(target);
-    setSyncNonce((n) => n + 1);
-    setLocalProgress(target);
-    progressRef.current = target;
+  const handleTapToJoinPlayback = () => {
+    if (!roomRef.current) return;
+    const expected = getExpectedHostTime(roomRef.current.state);
+    suppressMemberDivergeUntilRef.current = Date.now() + 2500;
+    setHasJoinedPlayback(true);
+    setIsMemberDiverged(false);
+    sendVidCoreCommand({ command: 'seek', time: expected });
+    if (roomRef.current.state.playing) {
+      sendVidCoreCommand({ command: 'play' });
+    } else {
+      sendVidCoreCommand({ command: 'pause' });
+    }
+    progressRef.current = expected;
+    setLocalProgress(expected);
+    resetHideTimer();
+  };
+
+  const handleResync = () => {
+    if (!roomRef.current) return;
+    const expected = getExpectedHostTime(roomRef.current.state);
+    suppressMemberDivergeUntilRef.current = Date.now() + 2500;
+    setIsMemberDiverged(false);
+    setHasJoinedPlayback(true);
+    if (roomRef.current.state.playing) {
+      sendVidCoreCommand({ command: 'seek', time: expected });
+      sendVidCoreCommand({ command: 'play' });
+    } else {
+      sendVidCoreCommand({ command: 'pause' });
+      sendVidCoreCommand({ command: 'seek', time: expected });
+    }
+    progressRef.current = expected;
+    setLocalProgress(expected);
+    resetHideTimer();
   };
 
   const handleClose = () => {
@@ -326,65 +598,77 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     onClose();
   };
 
-  // Watch Progress Listener from Videasy Player
+  // Watch Progress & Playback Sync Listener from VidCore Player
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== VIDCORE_ORIGIN) return;
+
+      console.debug('[VidCore message]', event.data);
+
       let msg: any = event.data;
       if (typeof msg === 'string') {
         try {
           msg = JSON.parse(msg);
-        } catch (e) {
+        } catch {
           return;
         }
       }
-      if (!msg || typeof msg !== 'object') return;
 
-      let watched: number | undefined;
-      let dur: number | undefined;
+      const parsed = parseVidCoreMessage(msg);
+      if (!parsed) return;
 
-      if (msg.data && typeof msg.data === 'object') {
-        if (msg.data.progress && typeof msg.data.progress === 'object') {
-          watched = msg.data.progress.watched ?? msg.data.progress.currentTime ?? msg.data.progress.time;
-          dur = msg.data.progress.duration;
-        } else if (typeof msg.data.progress === 'number') {
-          watched = msg.data.progress;
-          dur = msg.data.duration;
+      if (typeof parsed.currentTime === 'number' && !isNaN(parsed.currentTime) && parsed.currentTime >= 0) {
+        progressRef.current = parsed.currentTime;
+        setLocalProgress(parsed.currentTime);
+      }
+
+      if (typeof parsed.duration === 'number' && !isNaN(parsed.duration) && parsed.duration > 0) {
+        durationRef.current = parsed.duration;
+        setLocalDuration(parsed.duration);
+      }
+
+      if (parsed.name === 'play') {
+        isHostPlayingRef.current = true;
+      } else if (parsed.name === 'pause' || parsed.name === 'ended') {
+        isHostPlayingRef.current = false;
+      } else if (parsed.name === 'playerstatus' && typeof parsed.playing === 'boolean') {
+        isHostPlayingRef.current = parsed.playing;
+      }
+
+      const activeRoom = roomRef.current;
+      if (activeRoom && selectedServerRef.current === 'server2') {
+        const currentOrProgress =
+          typeof parsed.currentTime === 'number' && !isNaN(parsed.currentTime) && parsed.currentTime >= 0
+            ? parsed.currentTime
+            : progressRef.current;
+
+        if (isHostRef.current) {
+          if (parsed.name === 'play') {
+            sendHostPlayback('play', currentOrProgress);
+          } else if (parsed.name === 'pause') {
+            sendHostPlayback('pause', currentOrProgress);
+          } else if (parsed.name === 'seeked') {
+            sendHostPlayback('seek', currentOrProgress);
+          }
         } else {
-          watched = msg.data.currentTime ?? msg.data.time ?? msg.data.watched ?? msg.data.position ?? msg.data.seconds;
-          dur = msg.data.duration ?? msg.data.totalDuration ?? msg.data.length;
-        }
-      } else if (msg.progress && typeof msg.progress === 'object') {
-        watched = msg.progress.watched ?? msg.progress.currentTime ?? msg.progress.time;
-        dur = msg.progress.duration;
-      } else if (typeof msg.progress === 'number') {
-        watched = msg.progress;
-        dur = msg.duration;
-      } else if (
-        msg.currentTime !== undefined ||
-        msg.time !== undefined ||
-        msg.watched !== undefined ||
-        msg.position !== undefined ||
-        msg.seconds !== undefined
-      ) {
-        watched = msg.currentTime ?? msg.time ?? msg.watched ?? msg.position ?? msg.seconds;
-        dur = msg.duration ?? msg.totalDuration ?? msg.length;
-      }
-
-      if (typeof watched === 'number' && !isNaN(watched) && watched >= 0) {
-        progressRef.current = watched;
-        setLocalProgress(watched);
-        if (typeof dur === 'number' && !isNaN(dur) && dur > 0) {
-          durationRef.current = dur;
-          setLocalDuration(dur);
+          // Non-host members never broadcast playback events
+          if (!hasJoinedPlaybackRef.current) {
+            if (parsed.name === 'play') {
+              sendVidCoreCommand({ command: 'pause' });
+            }
+          } else if (Date.now() > suppressMemberDivergeUntilRef.current) {
+            if (parsed.name === 'pause' || parsed.name === 'seeked') {
+              setIsMemberDiverged(true);
+            } else if (parsed.name === 'play' && !activeRoom.state.playing) {
+              setIsMemberDiverged(true);
+            }
+          }
         }
       }
 
-      if (
-        msg.type === 'nextEpisode' ||
-        msg.event === 'nextEpisode' ||
-        msg.action === 'nextEpisode' ||
-        msg.type === 'NEXT_EPISODE'
-      ) {
+      // Non-host members ignore 'ended' events and follow host only
+      const isNonHost = Boolean(roomRef.current && !isHostRef.current);
+      if (parsed.name === 'ended' && !isNonHost && autoNext && activeType === 'tv') {
         const nextEp = seasonDetails?.episodes?.find((e: any) => e.episode_number === currentEpisode + 1);
         if (nextEp) {
           handleEpisodeChange(currentSeason, nextEp.episode_number);
@@ -399,19 +683,21 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [currentSeason, currentEpisode, seasonDetails, details]);
+  }, [autoNext, activeType, currentSeason, currentEpisode, seasonDetails, details, sendHostPlayback, sendVidCoreCommand]);
 
-  // Initialize localProgress and ref correctly when startTime changes
+  // Initialize localProgress and ref correctly when startTime or episode changes
   useEffect(() => {
-    setLocalProgress(startTime);
-    progressRef.current = startTime;
+    const initial = syncStartTime !== null ? syncStartTime : startTime;
+    setLocalProgress(initial);
+    progressRef.current = initial;
   }, [startTime, activeTmdbId, currentSeason, currentEpisode]);
 
-  // Auto-next logic - reading from refs for stability
+  // Auto-next logic - reading from refs for stability (disabled for non-host members in a Watch Party)
   useEffect(() => {
-    if (!autoNext || activeType !== 'tv' || !details || !seasonDetails) return;
+    if (isNonHostMember || !autoNext || activeType !== 'tv' || !details || !seasonDetails) return;
     
     const checkAutoNext = () => {
+      if (roomRef.current && !isHostRef.current) return;
       const duration = durationRef.current || (details?.episode_run_time?.[0] || 45) * 60;
       const progress = progressRef.current;
       
@@ -432,7 +718,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
     const interval = setInterval(checkAutoNext, 10000);
     return () => clearInterval(interval);
-  }, [autoNext, activeType, details, seasonDetails, currentEpisode, currentSeason]);
+  }, [isNonHostMember, autoNext, activeType, details, seasonDetails, currentEpisode, currentSeason]);
 
   useEffect(() => {
     const buildProgressData = () => {
@@ -496,14 +782,14 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   }, [activeTmdbId, activeType, currentSeason, currentEpisode, activeTitle, activePosterPath, activeBackdropPath, details]);
 
   const effectiveStartTime = syncStartTime !== null ? syncStartTime : startTime;
-  const timeParams = effectiveStartTime > 0 ? `&startAt=${effectiveStartTime}&t=${effectiveStartTime}&progress=${effectiveStartTime}` : '';
+  const startAtParam = effectiveStartTime > 0 ? `&startAt=${Math.floor(effectiveStartTime)}` : '';
   const playerUrl = selectedServer === 'server1'
     ? (activeType === 'movie'
         ? `https://embedmaster.link/movie/${activeTmdbId}`
         : `https://embedmaster.link/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}`)
     : (activeType === 'movie'
-        ? `https://player.videasy.net/movie/${activeTmdbId}?color=E50914&overlay=true&autoplay=true${timeParams}`
-        : `https://player.videasy.net/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}?color=E50914&overlay=true&autoplay=true&nextEpisode=true${timeParams}`);
+        ? `${VIDCORE_ORIGIN}/movie/${activeTmdbId}?autoPlay=true&theme=E50914${startAtParam}`
+        : `${VIDCORE_ORIGIN}/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}?autoPlay=true&theme=E50914${startAtParam}`);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -595,18 +881,23 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                 </div>
                 <button
                   onClick={() => handleServerChange('server1')}
-                  title="Server 1 (EmbedMaster)"
+                  disabled={Boolean(room)}
+                  title={
+                    room
+                      ? 'Watch Party uses the VidCore player so playback stays in sync.'
+                      : 'Server 1 (EmbedMaster)'
+                  }
                   className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all whitespace-nowrap ${
                     selectedServer === 'server1'
                       ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
                       : 'text-white/60 hover:text-white hover:bg-white/10'
-                  }`}
+                  } ${room ? 'opacity-40 cursor-not-allowed hover:bg-transparent hover:text-white/60' : ''}`}
                 >
                   Server 1
                 </button>
                 <button
                   onClick={() => handleServerChange('server2')}
-                  title="Server 2 (Videasy)"
+                  title="Server 2 (VidCore)"
                   className={`px-3 py-1 rounded-full font-black text-[10px] uppercase tracking-widest transition-all whitespace-nowrap ${
                     selectedServer === 'server2'
                       ? 'bg-accent-red text-white shadow-lg shadow-accent-red/20'
@@ -616,6 +907,19 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                   Server 2
                 </button>
               </div>
+
+              {/* Re-sync button when member manually paused or sought */}
+              {isNonHostMember && hasJoinedPlayback && isMemberDiverged && (
+                <button
+                  type="button"
+                  onClick={handleResync}
+                  title="Re-sync playback time and play/pause state to host"
+                  className="flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border bg-accent-red border-accent-red hover:bg-red-700 text-white shadow-2xl whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Re-sync</span>
+                </button>
+              )}
 
               {/* Watch Party Button */}
               <button
@@ -678,9 +982,43 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             src={playerUrl}
             className="w-full h-full border-none"
             allowFullScreen
-            allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; display-capture *; clipboard-write *; clipboard-read *; screen-wake-lock *; web-share *; accelerometer *; gyroscope *"
+            allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
             title="Video Player"
           />
+
+          {/* Member autoplay unlock overlay */}
+          {isNonHostMember && !hasJoinedPlayback && (
+            <button
+              type="button"
+              onClick={handleTapToJoinPlayback}
+              className="absolute inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col items-center justify-center gap-4 text-white cursor-pointer group focus:outline-none"
+            >
+              <span className="w-20 h-20 rounded-full bg-accent-red group-hover:bg-red-700 group-hover:scale-105 transition-all flex items-center justify-center shadow-2xl shadow-accent-red/30">
+                <Play className="w-8 h-8 fill-white text-white ml-1" />
+              </span>
+              <span className="text-xl md:text-2xl font-black tracking-tight">
+                Tap to join playback
+              </span>
+              <span className="text-xs text-text-secondary tabular-nums">
+                {room?.state.playing ? 'Host is playing' : 'Host is paused'}
+                {' · '}
+                {formatSeconds(room ? getExpectedHostTime(room.state) : 0)}
+              </span>
+            </button>
+          )}
+
+          {/* Persistent Re-sync floating CTA when diverged and panels are closed */}
+          {isNonHostMember && hasJoinedPlayback && isMemberDiverged && !showWatchParty && !showEpisodeList && (
+            <button
+              type="button"
+              onClick={handleResync}
+              title="Re-sync playback time and play/pause state to host"
+              className="absolute bottom-6 right-6 z-40 px-4 py-2.5 bg-accent-red hover:bg-red-700 text-white rounded-full font-black text-xs uppercase tracking-wider shadow-2xl flex items-center gap-2 whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Re-sync
+            </button>
+          )}
         </>
 
         {/* Watch Party Side Panel */}
@@ -697,9 +1035,11 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                 posterPath: activePosterPath,
                 backdropPath: activeBackdropPath,
                 hostTime: progressRef.current,
+                playing: selectedServer === 'server2' ? isHostPlayingRef.current : false,
               }}
               ownTime={localProgress}
-              onSyncToHost={handleSyncToHost}
+              isMemberDiverged={isMemberDiverged}
+              onSyncToHost={handleResync}
               onClose={() => setShowWatchParty(false)}
               onLeaveRoom={onLeaveRoom}
             />
@@ -738,20 +1078,44 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                       className="w-full bg-bg-secondary border border-white/10 rounded-xl pl-10 pr-4 py-2 text-[10px] font-bold uppercase tracking-widest outline-none focus:border-accent-red transition-all"
                     />
                   </div>
-                  <div className="flex items-center gap-2 bg-bg-secondary border border-white/10 rounded-xl px-4 py-2">
+                  <div
+                    title={isNonHostMember ? 'Only the host can change this' : undefined}
+                    className={`flex items-center gap-2 bg-bg-secondary border border-white/10 rounded-xl px-4 py-2 ${
+                      isNonHostMember ? 'opacity-50 cursor-not-allowed' : ''
+                    }`}
+                  >
                     <span className="text-[9px] font-black uppercase tracking-widest text-text-muted">Auto Next</span>
-                    <button onClick={() => setAutoNext(!autoNext)} className="text-accent-red">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isNonHostMember) return;
+                        setAutoNext(!autoNext);
+                      }}
+                      disabled={isNonHostMember}
+                      title={isNonHostMember ? 'Only the host can change this' : 'Toggle Auto Next'}
+                      className={`text-accent-red ${isNonHostMember ? 'cursor-not-allowed' : ''}`}
+                    >
                       {autoNext ? <ToggleRight className="w-5 h-5" /> : <Toggle className="w-5 h-5 opacity-40" />}
                     </button>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-4">
-                  <div className="relative">
+                  <div
+                    className="relative"
+                    title={isNonHostMember ? 'Only the host can change this' : undefined}
+                  >
                     <select 
                       value={currentSeason}
-                      onChange={(e) => setCurrentSeason(Number(e.target.value))}
-                      className="appearance-none bg-bg-secondary border border-white/10 rounded-xl px-6 py-2.5 text-xs font-black uppercase tracking-widest outline-none focus:border-accent-red transition-all pr-12 cursor-pointer"
+                      disabled={isNonHostMember}
+                      title={isNonHostMember ? 'Only the host can change this' : undefined}
+                      onChange={(e) => {
+                        if (isNonHostMember) return;
+                        setCurrentSeason(Number(e.target.value));
+                      }}
+                      className={`appearance-none bg-bg-secondary border border-white/10 rounded-xl px-6 py-2.5 text-xs font-black uppercase tracking-widest outline-none focus:border-accent-red transition-all pr-12 ${
+                        isNonHostMember ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                      }`}
                     >
                       {details?.seasons?.filter((s: any) => s.season_number > 0).map((s: any) => (
                         <option key={s.id} value={s.season_number}>
@@ -773,12 +1137,20 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                   return (
                     <button
                       key={ep.id}
-                      onClick={() => handleEpisodeChange(currentSeason, ep.episode_number)}
+                      type="button"
+                      disabled={isNonHostMember}
+                      title={isNonHostMember ? 'Only the host can change this' : undefined}
+                      onClick={() => {
+                        if (isNonHostMember) return;
+                        handleEpisodeChange(currentSeason, ep.episode_number);
+                      }}
                       className={`w-full flex gap-5 p-4 rounded-3xl transition-all border text-left group relative overflow-hidden ${
                         isActive 
                           ? 'bg-accent-red/10 border-accent-red/50 shadow-[0_0_30px_rgba(229,9,20,0.1)]' 
-                          : 'bg-white/5 border-transparent hover:bg-white/10 hover:border-white/20'
-                      }`}
+                          : isNonHostMember
+                            ? 'bg-white/5 border-transparent'
+                            : 'bg-white/5 border-transparent hover:bg-white/10 hover:border-white/20'
+                      } ${isNonHostMember ? 'cursor-not-allowed opacity-80' : ''}`}
                     >
                       <div className="relative flex-shrink-0 w-36 md:w-44 aspect-video rounded-2xl overflow-hidden bg-bg-secondary shadow-lg">
                         <img
