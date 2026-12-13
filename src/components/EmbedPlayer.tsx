@@ -8,6 +8,65 @@ import { WatchPartyPanel } from './WatchPartyPanel';
 import { isFinished } from '../utils/watchProgress';
 
 const VIDCORE_ORIGIN = 'https://vidcore.io';
+const SYNC_LATENCY_STORAGE_KEY = 'flick_sync_latency';
+
+type SyncReason =
+  | 'join'
+  | 'resync'
+  | 'drift'
+  | 'host_play'
+  | 'host_pause'
+  | 'host_seek'
+  | 'reload';
+
+interface SyncLatencies {
+  seekLatencyShort: number;
+  seekLatencyLong: number;
+  loadLatency: number;
+}
+
+const DEFAULT_SYNC_LATENCIES: SyncLatencies = {
+  seekLatencyShort: 1.5,
+  seekLatencyLong: 4,
+  loadLatency: 6,
+};
+
+function clampLatency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(20, value));
+}
+
+function loadSyncLatencies(): SyncLatencies {
+  try {
+    const raw = localStorage.getItem(SYNC_LATENCY_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SYNC_LATENCIES };
+    const parsed = JSON.parse(raw);
+    return {
+      seekLatencyShort:
+        typeof parsed?.seekLatencyShort === 'number'
+          ? clampLatency(parsed.seekLatencyShort)
+          : DEFAULT_SYNC_LATENCIES.seekLatencyShort,
+      seekLatencyLong:
+        typeof parsed?.seekLatencyLong === 'number'
+          ? clampLatency(parsed.seekLatencyLong)
+          : DEFAULT_SYNC_LATENCIES.seekLatencyLong,
+      loadLatency:
+        typeof parsed?.loadLatency === 'number'
+          ? clampLatency(parsed.loadLatency)
+          : DEFAULT_SYNC_LATENCIES.loadLatency,
+    };
+  } catch {
+    return { ...DEFAULT_SYNC_LATENCIES };
+  }
+}
+
+function saveSyncLatencies(latencies: SyncLatencies): void {
+  try {
+    localStorage.setItem(SYNC_LATENCY_STORAGE_KEY, JSON.stringify(latencies));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface ParsedVidCoreEvent {
   name: string;
@@ -121,6 +180,18 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     getExpectedHostTime,
   } = useWatchParty();
 
+  const seekLatencyShortRef = useRef<number>(DEFAULT_SYNC_LATENCIES.seekLatencyShort);
+  const seekLatencyLongRef = useRef<number>(DEFAULT_SYNC_LATENCIES.seekLatencyLong);
+  const loadLatencyRef = useRef<number>(DEFAULT_SYNC_LATENCIES.loadLatency);
+  const latenciesInitializedRef = useRef<boolean>(false);
+  if (!latenciesInitializedRef.current) {
+    latenciesInitializedRef.current = true;
+    const loaded = loadSyncLatencies();
+    seekLatencyShortRef.current = loaded.seekLatencyShort;
+    seekLatencyLongRef.current = loaded.seekLatencyLong;
+    loadLatencyRef.current = loaded.loadLatency;
+  }
+
   const useRoomDefaults = Boolean(room && (!tmdbId || room.state.tmdbId === tmdbId));
   const [currentSeason, setCurrentSeason] = useState(useRoomDefaults ? (room?.state.season || season) : season);
   const [currentEpisode, setCurrentEpisode] = useState(useRoomDefaults ? (room?.state.episode || episode) : episode);
@@ -133,11 +204,14 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const [isMemberDiverged, setIsMemberDiverged] = useState<boolean>(false);
   const [syncStartTime, setSyncStartTime] = useState<number | null>(() => {
     if (room && !isHost) {
-      return Math.floor(getExpectedHostTime(room.state));
+      const base = getExpectedHostTime(room.state);
+      return Math.floor(base + (room.state.playing ? loadLatencyRef.current : 0));
     }
     return null;
   });
-  const [syncAutoPlay, setSyncAutoPlay] = useState<boolean | null>(null);
+  const [syncAutoPlay, setSyncAutoPlay] = useState<boolean | null>(() =>
+    room && !isHost ? Boolean(room.state.playing) : null
+  );
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced'>('idle');
   const [syncNonce, setSyncNonce] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -179,6 +253,12 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const isSyncingRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
   const syncedBadgeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const autoDriftCooldownUntilRef = useRef<number>(0);
+  const lastTimeupdateAtRef = useRef<number>(Date.now());
+  const iframeLoadStartMsRef = useRef<number | null>(null);
+  const nextLoadModeRef = useRef<'join' | 'reload'>('join');
+  const pendingLoadMeasureRef = useRef<'join' | 'reload' | null>(null);
+  const pendingLoadCorrectRef = useRef<'join' | 'reload' | null>(null);
   const statusResolversRef = useRef<Set<(status: { currentTime?: number; playing?: boolean }) => void>>(new Set());
   const hasJoinedPlaybackRef = useRef<boolean>(hasJoinedPlayback);
   const isMemberDivergedRef = useRef<boolean>(isMemberDiverged);
@@ -186,6 +266,10 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
   useEffect(() => {
     isMountedRef.current = true;
+    const loaded = loadSyncLatencies();
+    seekLatencyShortRef.current = loaded.seekLatencyShort;
+    seekLatencyLongRef.current = loaded.seekLatencyLong;
+    loadLatencyRef.current = loaded.loadLatency;
     return () => {
       isMountedRef.current = false;
       if (syncedBadgeTimerRef.current) {
@@ -411,11 +495,15 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           isHostPlayingRef.current = false;
         }
       } else {
-        const expected = Math.floor(getExpectedHostTime(room.state));
+        const expected = getExpectedHostTime(room.state);
+        const startWithLead = Math.floor(
+          expected + (room.state.playing ? loadLatencyRef.current : 0)
+        );
         setHasJoinedPlayback(false);
         setIsMemberDiverged(false);
-        setSyncAutoPlay(null);
-        setSyncStartTime(expected);
+        nextLoadModeRef.current = 'join';
+        setSyncAutoPlay(Boolean(room.state.playing));
+        setSyncStartTime(startWithLead);
         setSyncNonce((n) => n + 1);
         progressRef.current = expected;
         setLocalProgress(expected);
@@ -470,9 +558,13 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       setSelectedServer(room.state.server);
     }
     if (mediaChanged) {
-      const expected = Math.floor(getExpectedHostTime(room.state));
-      setSyncAutoPlay(null);
-      setSyncStartTime(expected);
+      const expected = getExpectedHostTime(room.state);
+      const startWithLead = Math.floor(
+        expected + (room.state.playing ? loadLatencyRef.current : 0)
+      );
+      nextLoadModeRef.current = 'join';
+      setSyncAutoPlay(Boolean(room.state.playing));
+      setSyncStartTime(startWithLead);
       setSyncNonce((n) => n + 1);
       progressRef.current = expected;
       setLocalProgress(expected);
@@ -489,81 +581,514 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     getExpectedHostTime,
   ]);
 
-  // Host emits host_time every 5 seconds while playing AND while paused
+  const requestPlayerStatus = useCallback(
+    (timeoutMs = 1200) => {
+      return new Promise<{ currentTime?: number; playing?: boolean } | null>((resolve) => {
+        let settled = false;
+        const handler = (status: { currentTime?: number; playing?: boolean }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(status);
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          statusResolversRef.current.delete(handler);
+          resolve(null);
+        }, timeoutMs);
+        statusResolversRef.current.add(handler);
+        sendVidCoreCommand({ command: 'getStatus' });
+      });
+    },
+    [sendVidCoreCommand]
+  );
+
+  const getFreshHostTime = useCallback(async (): Promise<number> => {
+    const status = await requestPlayerStatus(800);
+    if (
+      status &&
+      typeof status.currentTime === 'number' &&
+      !Number.isNaN(status.currentTime) &&
+      status.currentTime >= 0
+    ) {
+      progressRef.current = status.currentTime;
+      setLocalProgress(status.currentTime);
+      lastTimeupdateAtRef.current = Date.now();
+      if (typeof status.playing === 'boolean') {
+        isHostPlayingRef.current = status.playing;
+        isPlayerPlayingRef.current = status.playing;
+      }
+      return status.currentTime;
+    }
+
+    let fallback = Math.max(0, Number(progressRef.current) || 0);
+    if (isHostPlayingRef.current) {
+      const sinceUpdateSec = Math.max(0, (Date.now() - lastTimeupdateAtRef.current) / 1000);
+      fallback += Math.min(3, sinceUpdateSec);
+    }
+    return fallback;
+  }, [requestPlayerStatus]);
+
+  const correctTo = useCallback(
+    async (
+      reason: SyncReason,
+      options: {
+        stateSnapshot?: NonNullable<typeof room>['state'];
+        fetchFreshState?: boolean;
+        ownStatusOverride?: { currentTime?: number; playing?: boolean } | null;
+        allowReload?: boolean;
+        showBadge?: boolean;
+      } = {}
+    ) => {
+      if (isSyncingRef.current || !roomRef.current || isHostRef.current) return;
+      if (selectedServerRef.current !== 'server2') return;
+
+      const allowReload = options.allowReload !== false;
+      const showBadge = options.showBadge ?? (reason === 'resync' || reason === 'join');
+
+      isSyncingRef.current = true;
+      suppressMemberDivergeUntilRef.current = Date.now() + 60000;
+
+      if (showBadge) {
+        if (syncedBadgeTimerRef.current) {
+          clearTimeout(syncedBadgeTimerRef.current);
+          syncedBadgeTimerRef.current = null;
+        }
+        setSyncStatus('syncing');
+      }
+
+      let badgeSetToSynced = false;
+      let triggeredReload = false;
+
+      try {
+        let activeState = options.stateSnapshot ?? roomRef.current?.state;
+
+        if (options.fetchFreshState) {
+          const fetched = await fetchLatestRoomState();
+          if (!isMountedRef.current || !roomRef.current || !fetched) return;
+          activeState = fetched;
+        }
+
+        if (!activeState) return;
+
+        if (activeState.type === 'tv') {
+          if (activeState.season && activeState.season !== currentSeason) {
+            setCurrentSeason(activeState.season);
+          }
+          if (activeState.episode && activeState.episode !== currentEpisode) {
+            setCurrentEpisode(activeState.episode);
+          }
+        }
+
+        const getLatestState = () => {
+          const ctxState = roomRef.current?.state;
+          if (!ctxState) return activeState!;
+          if (!activeState) return ctxState;
+          return ctxState.updatedAt >= activeState.updatedAt ? ctxState : activeState;
+        };
+
+        let correctionsMade = 0;
+        let consecutiveNoReply = 0;
+        let synced = false;
+
+        while (correctionsMade < 3) {
+          if (!isMountedRef.current || !roomRef.current) return;
+          suppressMemberDivergeUntilRef.current = Date.now() + 60000;
+
+          // (a) Ask player for fresh position with getStatus (never use progressRef)
+          const ownStatus =
+            correctionsMade === 0 && consecutiveNoReply === 0 && options.ownStatusOverride
+              ? options.ownStatusOverride
+              : await requestPlayerStatus(1200);
+
+          if (!isMountedRef.current || !roomRef.current) return;
+
+          if (
+            !ownStatus ||
+            typeof ownStatus.currentTime !== 'number' ||
+            Number.isNaN(ownStatus.currentTime)
+          ) {
+            consecutiveNoReply += 1;
+            console.debug('[sync]', {
+              reason,
+              own: null,
+              target: Number(getExpectedHostTime(getLatestState()).toFixed(2)),
+              lead: 0,
+              landingError: null,
+              consecutiveNoReply,
+              seekLatencyShort: Number(seekLatencyShortRef.current.toFixed(2)),
+              seekLatencyLong: Number(seekLatencyLongRef.current.toFixed(2)),
+              loadLatency: Number(loadLatencyRef.current.toFixed(2)),
+            });
+
+            if (consecutiveNoReply >= 3) {
+              if (allowReload) {
+                const latest = getLatestState();
+                const targetNow = getExpectedHostTime(latest);
+                const startAtTarget = Math.floor(
+                  targetNow + (latest.playing ? loadLatencyRef.current : 0)
+                );
+                triggeredReload = true;
+                setIsMemberDiverged(false);
+                nextLoadModeRef.current = 'reload';
+                setSyncAutoPlay(Boolean(latest.playing));
+                setSyncStartTime(startAtTarget);
+                setSyncNonce((n) => n + 1);
+              }
+              return;
+            }
+
+            await new Promise((r) => setTimeout(r, 700));
+            continue;
+          }
+
+          consecutiveNoReply = 0;
+          const own = ownStatus.currentTime;
+          const ownPlaying = ownStatus.playing;
+          progressRef.current = own;
+          setLocalProgress(own);
+          if (typeof ownPlaying === 'boolean') {
+            isPlayerPlayingRef.current = ownPlaying;
+          }
+
+          // (b) target and drift
+          const latestBeforeSeek = getLatestState();
+          const target = getExpectedHostTime(latestBeforeSeek);
+          const drift = target - own;
+          const hostPlaying = Boolean(latestBeforeSeek.playing);
+
+          // (c) Within 1.5s: do nothing if play/pause matches, else play/pause without seeking
+          if (Math.abs(drift) <= 1.5) {
+            if (ownPlaying !== hostPlaying) {
+              if (hostPlaying) {
+                sendVidCoreCommand({ command: 'play' });
+                isPlayerPlayingRef.current = true;
+              } else {
+                sendVidCoreCommand({ command: 'pause' });
+                isPlayerPlayingRef.current = false;
+              }
+            }
+            console.debug('[sync]', {
+              reason,
+              own: Number(own.toFixed(2)),
+              target: Number(target.toFixed(2)),
+              lead: 0,
+              landingError: 0,
+              seekLatencyShort: Number(seekLatencyShortRef.current.toFixed(2)),
+              seekLatencyLong: Number(seekLatencyLongRef.current.toFixed(2)),
+              loadLatency: Number(loadLatencyRef.current.toFixed(2)),
+            });
+            synced = true;
+            break;
+          }
+
+          // (d) Choose lead and send seek FIRST, then play or pause
+          const isShortJump = Math.abs(drift) < 20;
+          const lead = hostPlaying
+            ? isShortJump
+              ? seekLatencyShortRef.current
+              : seekLatencyLongRef.current
+            : 0;
+          const seekTarget = Math.max(0, hostPlaying ? target + lead : target);
+
+          sendVidCoreCommand({ command: 'seek', time: seekTarget });
+          if (hostPlaying) {
+            sendVidCoreCommand({ command: 'play' });
+            isPlayerPlayingRef.current = true;
+          } else {
+            sendVidCoreCommand({ command: 'pause' });
+            isPlayerPlayingRef.current = false;
+          }
+
+          correctionsMade += 1;
+
+          // (e) Landing check: poll getStatus every 500 ms up to 15 s
+          const pollDeadline = Date.now() + 15000;
+          let baselineAfterSeek: number | null = null;
+          let landedTime: number | null = null;
+          let landedPlaying: boolean | undefined = undefined;
+          let gotPollReply = false;
+          let pollAttempts = 0;
+
+          while (Date.now() < pollDeadline) {
+            await new Promise((r) => setTimeout(r, 500));
+            if (!isMountedRef.current || !roomRef.current) return;
+            suppressMemberDivergeUntilRef.current = Date.now() + 60000;
+            pollAttempts += 1;
+
+            const pollStatus = await requestPlayerStatus(500);
+            if (!isMountedRef.current || !roomRef.current) return;
+
+            if (
+              !pollStatus ||
+              typeof pollStatus.currentTime !== 'number' ||
+              Number.isNaN(pollStatus.currentTime)
+            ) {
+              continue;
+            }
+
+            gotPollReply = true;
+            const reportedT = pollStatus.currentTime;
+            const reportedP = pollStatus.playing;
+            progressRef.current = reportedT;
+            setLocalProgress(reportedT);
+            lastTimeupdateAtRef.current = Date.now();
+            if (typeof reportedP === 'boolean') {
+              isPlayerPlayingRef.current = reportedP;
+            }
+
+            const latestDuringPoll = getLatestState();
+            const currentHostTarget = getExpectedHostTime(latestDuringPoll);
+
+            if (!latestDuringPoll.playing) {
+              if (Math.abs(reportedT - currentHostTarget) <= 1 && reportedP !== true) {
+                landedTime = reportedT;
+                landedPlaying = reportedP;
+                break;
+              }
+            } else {
+              const seekAccepted =
+                Math.abs(seekTarget - own) < 1 ||
+                Math.abs(reportedT - own) >= 0.5 ||
+                Math.abs(reportedT - seekTarget) <= 15 ||
+                pollAttempts >= 3;
+
+              if (seekAccepted) {
+                if (baselineAfterSeek === null) {
+                  baselineAfterSeek = reportedT;
+                } else if (reportedP === true && reportedT - baselineAfterSeek >= 0.5) {
+                  landedTime = reportedT;
+                  landedPlaying = reportedP;
+                  break;
+                }
+              }
+            }
+
+            landedTime = reportedT;
+            landedPlaying = reportedP;
+          }
+
+          if (!gotPollReply || landedTime === null) {
+            consecutiveNoReply += 1;
+            console.debug('[sync]', {
+              reason,
+              own: Number(own.toFixed(2)),
+              target: Number(target.toFixed(2)),
+              lead: Number(lead.toFixed(2)),
+              landingError: null,
+              consecutiveNoReply,
+              seekLatencyShort: Number(seekLatencyShortRef.current.toFixed(2)),
+              seekLatencyLong: Number(seekLatencyLongRef.current.toFixed(2)),
+              loadLatency: Number(loadLatencyRef.current.toFixed(2)),
+            });
+
+            if (consecutiveNoReply >= 3 && allowReload) {
+              const latest = getLatestState();
+              const targetNow = getExpectedHostTime(latest);
+              const startAtTarget = Math.floor(
+                targetNow + (latest.playing ? loadLatencyRef.current : 0)
+              );
+              triggeredReload = true;
+              setIsMemberDiverged(false);
+              nextLoadModeRef.current = 'reload';
+              setSyncAutoPlay(Boolean(latest.playing));
+              setSyncStartTime(startAtTarget);
+              setSyncNonce((n) => n + 1);
+              return;
+            }
+            continue;
+          }
+
+          consecutiveNoReply = 0;
+
+          const latestAfterLand = getLatestState();
+          const targetAfterLand = getExpectedHostTime(latestAfterLand);
+          const landingError = targetAfterLand - landedTime;
+
+          if (hostPlaying && latestAfterLand.playing) {
+            const activeLatencyRef = isShortJump ? seekLatencyShortRef : seekLatencyLongRef;
+            activeLatencyRef.current = clampLatency(
+              activeLatencyRef.current + landingError * 0.7
+            );
+            saveSyncLatencies({
+              seekLatencyShort: seekLatencyShortRef.current,
+              seekLatencyLong: seekLatencyLongRef.current,
+              loadLatency: loadLatencyRef.current,
+            });
+          }
+
+          console.debug('[sync]', {
+            reason,
+            own: Number(own.toFixed(2)),
+            target: Number(target.toFixed(2)),
+            lead: Number(lead.toFixed(2)),
+            landingError: Number(landingError.toFixed(2)),
+            seekLatencyShort: Number(seekLatencyShortRef.current.toFixed(2)),
+            seekLatencyLong: Number(seekLatencyLongRef.current.toFixed(2)),
+            loadLatency: Number(loadLatencyRef.current.toFixed(2)),
+          });
+
+          if (
+            Math.abs(landingError) <= 1.5 &&
+            landedPlaying === Boolean(latestAfterLand.playing)
+          ) {
+            synced = true;
+            break;
+          }
+        }
+
+        if (!isMountedRef.current || !roomRef.current) return;
+
+        if (synced) {
+          setIsMemberDiverged(false);
+          if (showBadge) {
+            badgeSetToSynced = true;
+            setSyncStatus('synced');
+            syncedBadgeTimerRef.current = setTimeout(() => {
+              if (isMountedRef.current) {
+                setSyncStatus('idle');
+              }
+            }, 2000);
+          }
+        }
+      } finally {
+        const now = Date.now();
+        suppressMemberDivergeUntilRef.current = now + 3000;
+        autoDriftCooldownUntilRef.current = now + 10000;
+        isSyncingRef.current = false;
+        if (isMountedRef.current && showBadge && !badgeSetToSynced) {
+          setSyncStatus('idle');
+        }
+      }
+    },
+    [
+      fetchLatestRoomState,
+      requestPlayerStatus,
+      getExpectedHostTime,
+      sendVidCoreCommand,
+      currentSeason,
+      currentEpisode,
+    ]
+  );
+
+  const correctToRef = useRef(correctTo);
+  correctToRef.current = correctTo;
+
+  const syncToHost = useCallback(async () => {
+    if (isSyncingRef.current || !roomRef.current) return;
+    const isInitialJoin = !hasJoinedPlaybackRef.current;
+    if (isInitialJoin) {
+      setHasJoinedPlayback(true);
+      pendingLoadCorrectRef.current = null;
+    }
+    resetHideTimer();
+    await correctTo(isInitialJoin ? 'join' : 'resync', {
+      fetchFreshState: true,
+      showBadge: true,
+    });
+  }, [correctTo]);
+
+  // Host emits host_time every 5 seconds while playing AND while paused, fetching fresh currentTime first
   useEffect(() => {
     if (!room || !isHost) return;
-    if (selectedServerRef.current === 'server2') {
-      sendHostTime(progressRef.current, isHostPlayingRef.current);
-    }
-    const interval = setInterval(() => {
-      if (selectedServerRef.current === 'server2') {
-        sendHostTime(progressRef.current, isHostPlayingRef.current);
-      }
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [room?.roomId, isHost, sendHostTime]);
+    let cancelled = false;
 
-  // Member: subscribe to host_playback (play / pause / seek)
+    const emitHeartbeat = async () => {
+      if (selectedServerRef.current !== 'server2') return;
+      const hostTime = await getFreshHostTime();
+      if (cancelled || !roomRef.current || !isHostRef.current) return;
+      sendHostTime(hostTime, isHostPlayingRef.current);
+    };
+
+    void emitHeartbeat();
+    const interval = setInterval(() => {
+      void emitHeartbeat();
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [room?.roomId, isHost, sendHostTime, getFreshHostTime]);
+
+  // Member: subscribe to host_playback (play / pause / seek) -> delegate to correctTo
   useEffect(() => {
     return subscribeHostPlayback((event) => {
       if (!roomRef.current || isHostRef.current || selectedServerRef.current !== 'server2') return;
-      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current || isSyncingRef.current) return;
+      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current) return;
 
-      suppressMemberDivergeUntilRef.current = Date.now() + 2000;
-      if (event.action === 'play') {
-        const targetTime = Math.max(0, event.time + event.estimatedDelaySec);
-        sendVidCoreCommand({ command: 'seek', time: targetTime });
-        sendVidCoreCommand({ command: 'play' });
-        isPlayerPlayingRef.current = true;
-        progressRef.current = targetTime;
-        setLocalProgress(targetTime);
-      } else if (event.action === 'pause') {
-        sendVidCoreCommand({ command: 'seek', time: event.time });
-        sendVidCoreCommand({ command: 'pause' });
-        isPlayerPlayingRef.current = false;
-        progressRef.current = event.time;
-        setLocalProgress(event.time);
-      } else if (event.action === 'seek') {
-        sendVidCoreCommand({ command: 'seek', time: event.time });
-        progressRef.current = event.time;
-        setLocalProgress(event.time);
-      }
+      const eventState = {
+        ...roomRef.current.state,
+        hostTime: event.time,
+        playing: event.playing,
+        updatedAt: event.updatedAt,
+      };
+      const reason: SyncReason =
+        event.action === 'play'
+          ? 'host_play'
+          : event.action === 'pause'
+            ? 'host_pause'
+            : 'host_seek';
+
+      void correctTo(reason, {
+        stateSnapshot: eventState,
+        showBadge: false,
+      });
     });
-  }, [subscribeHostPlayback, sendVidCoreCommand]);
+  }, [subscribeHostPlayback, correctTo]);
 
-  // Member: drift and pause-state correction on host_time updates
+  // Member: automatic drift correction on host_time heartbeat (poll getStatus first, call correctTo only if |drift| > 2.5s)
   useEffect(() => {
     return subscribeHostTime((payload) => {
       if (!roomRef.current || isHostRef.current || selectedServerRef.current !== 'server2') return;
       if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current || isSyncingRef.current) return;
       if (Date.now() <= suppressMemberDivergeUntilRef.current) return;
+      if (Date.now() < autoDriftCooldownUntilRef.current) return;
 
-      if (!payload.playing) {
-        if (isPlayerPlayingRef.current || Math.abs(progressRef.current - payload.hostTime) > 1.5) {
-          suppressMemberDivergeUntilRef.current = Date.now() + 2500;
-          sendVidCoreCommand({ command: 'seek', time: payload.hostTime });
+      void (async () => {
+        const status = await requestPlayerStatus(1000);
+        if (!isMountedRef.current || !roomRef.current || isHostRef.current) return;
+        if (selectedServerRef.current !== 'server2') return;
+        if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current || isSyncingRef.current) return;
+        if (Date.now() <= suppressMemberDivergeUntilRef.current) return;
+        if (Date.now() < autoDriftCooldownUntilRef.current) return;
+
+        if (!status || typeof status.currentTime !== 'number' || Number.isNaN(status.currentTime)) {
+          return;
+        }
+
+        const freshOwn = status.currentTime;
+        progressRef.current = freshOwn;
+        setLocalProgress(freshOwn);
+        lastTimeupdateAtRef.current = Date.now();
+        if (typeof status.playing === 'boolean') {
+          isPlayerPlayingRef.current = status.playing;
+        }
+
+        const targetState = {
+          ...roomRef.current.state,
+          hostTime: payload.hostTime,
+          playing: payload.playing,
+          updatedAt: payload.updatedAt,
+        };
+        const expectedTime = getExpectedHostTime(targetState);
+        const drift = expectedTime - freshOwn;
+
+        if (Math.abs(drift) > 2.5) {
+          void correctTo('drift', {
+            stateSnapshot: targetState,
+            ownStatusOverride: status,
+            showBadge: false,
+          });
+        } else if (!payload.playing && status.playing === true) {
+          suppressMemberDivergeUntilRef.current = Date.now() + 3000;
           sendVidCoreCommand({ command: 'pause' });
           isPlayerPlayingRef.current = false;
-          progressRef.current = payload.hostTime;
-          setLocalProgress(payload.hostTime);
         }
-        return;
-      }
-
-      const expectedTime = getExpectedHostTime({
-        ...roomRef.current.state,
-        hostTime: payload.hostTime,
-        playing: payload.playing,
-        updatedAt: payload.updatedAt,
-      });
-      if (Math.abs(progressRef.current - expectedTime) > 3) {
-        suppressMemberDivergeUntilRef.current = Date.now() + 2500;
-        sendVidCoreCommand({ command: 'seek', time: expectedTime });
-        progressRef.current = expectedTime;
-        setLocalProgress(expectedTime);
-      }
+      })();
     });
-  }, [subscribeHostTime, getExpectedHostTime, sendVidCoreCommand]);
+  }, [subscribeHostTime, getExpectedHostTime, requestPlayerStatus, correctTo, sendVidCoreCommand]);
 
   const handleEpisodeChange = (s: number, e: number) => {
     if (roomRef.current && !isHostRef.current) return;
@@ -620,173 +1145,6 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       });
     }
   };
-
-  const requestPlayerStatus = useCallback(
-    (timeoutMs = 1200) => {
-      return new Promise<{ currentTime?: number; playing?: boolean } | null>((resolve) => {
-        let settled = false;
-        const handler = (status: { currentTime?: number; playing?: boolean }) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(status);
-        };
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          statusResolversRef.current.delete(handler);
-          resolve(null);
-        }, timeoutMs);
-        statusResolversRef.current.add(handler);
-        sendVidCoreCommand({ command: 'getStatus' });
-      });
-    },
-    [sendVidCoreCommand]
-  );
-
-  const syncToHost = useCallback(async () => {
-    if (isSyncingRef.current || !roomRef.current) return;
-
-    isSyncingRef.current = true;
-    if (syncedBadgeTimerRef.current) {
-      clearTimeout(syncedBadgeTimerRef.current);
-      syncedBadgeTimerRef.current = null;
-    }
-    setSyncStatus('syncing');
-    suppressMemberDivergeUntilRef.current = Date.now() + 15000;
-    if (!hasJoinedPlaybackRef.current) {
-      setHasJoinedPlayback(true);
-    }
-    resetHideTimer();
-
-    let nextStatus: 'idle' | 'synced' = 'idle';
-
-    try {
-      const freshState = await fetchLatestRoomState();
-      if (!isMountedRef.current || !roomRef.current || !freshState) {
-        return;
-      }
-
-      if (freshState.type === 'tv') {
-        if (freshState.season && freshState.season !== currentSeason) {
-          setCurrentSeason(freshState.season);
-        }
-        if (freshState.episode && freshState.episode !== currentEpisode) {
-          setCurrentEpisode(freshState.episode);
-        }
-      }
-
-      const MAX_ATTEMPTS = 4;
-      let measuredLatencySec = 0;
-      let synced = false;
-      let finalTarget = getExpectedHostTime(freshState);
-
-      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        if (!isMountedRef.current || !roomRef.current) return;
-        suppressMemberDivergeUntilRef.current = Date.now() + 15000;
-
-        const baseTarget = getExpectedHostTime(freshState);
-        const sendTarget = freshState.playing
-          ? Math.max(0, baseTarget + measuredLatencySec)
-          : baseTarget;
-
-        const attemptStartMs = Date.now();
-        // Send seek FIRST, then play or pause (never pause before seeking)
-        sendVidCoreCommand({ command: 'seek', time: sendTarget });
-        if (freshState.playing) {
-          sendVidCoreCommand({ command: 'play' });
-          isPlayerPlayingRef.current = true;
-        } else {
-          sendVidCoreCommand({ command: 'pause' });
-          isPlayerPlayingRef.current = false;
-        }
-        progressRef.current = sendTarget;
-        setLocalProgress(sendTarget);
-
-        await new Promise((r) => setTimeout(r, 700));
-        if (!isMountedRef.current || !roomRef.current) return;
-
-        const status = await requestPlayerStatus(1200);
-        if (!isMountedRef.current || !roomRef.current) return;
-
-        const currentTarget = getExpectedHostTime(freshState);
-        finalTarget = currentTarget;
-
-        const reportedTime =
-          typeof status?.currentTime === 'number' && !Number.isNaN(status.currentTime)
-            ? status.currentTime
-            : undefined;
-        const reportedPlaying =
-          typeof status?.playing === 'boolean' ? status.playing : undefined;
-
-        if (typeof reportedTime === 'number') {
-          progressRef.current = reportedTime;
-          setLocalProgress(reportedTime);
-        }
-        if (typeof reportedPlaying === 'boolean') {
-          isPlayerPlayingRef.current = reportedPlaying;
-        }
-
-        console.debug('[resync]', {
-          attempt,
-          target: Number(currentTarget.toFixed(2)),
-          currentTime: reportedTime,
-          playing: reportedPlaying,
-          expectedPlaying: freshState.playing,
-        });
-
-        const timeDiff =
-          typeof reportedTime === 'number' ? Math.abs(reportedTime - currentTarget) : Infinity;
-        const playingMatches = reportedPlaying === freshState.playing;
-
-        if (timeDiff <= 1.5 && playingMatches) {
-          synced = true;
-          break;
-        }
-
-        if (freshState.playing) {
-          if (typeof reportedTime === 'number') {
-            const lagSec = currentTarget - reportedTime;
-            if (Math.abs(lagSec) <= 10) {
-              measuredLatencySec = Math.max(0, Math.min(5, measuredLatencySec + lagSec));
-            } else {
-              measuredLatencySec = Math.min(3, (Date.now() - attemptStartMs) / 1000);
-            }
-          } else {
-            measuredLatencySec = Math.min(3, (Date.now() - attemptStartMs) / 1000);
-          }
-        }
-
-        if (attempt < MAX_ATTEMPTS) {
-          await new Promise((r) => setTimeout(r, 700));
-        }
-      }
-
-      if (!isMountedRef.current || !roomRef.current) return;
-
-      if (synced) {
-        setIsMemberDiverged(false);
-        nextStatus = 'synced';
-        setSyncStatus('synced');
-        syncedBadgeTimerRef.current = setTimeout(() => {
-          if (isMountedRef.current) {
-            setSyncStatus('idle');
-          }
-        }, 2000);
-      } else {
-        setIsMemberDiverged(false);
-        setSyncAutoPlay(Boolean(freshState.playing));
-        setSyncStartTime(Math.floor(finalTarget));
-        setSyncNonce((n) => n + 1);
-      }
-    } finally {
-      suppressMemberDivergeUntilRef.current = Date.now() + 2000;
-      isSyncingRef.current = false;
-      if (isMountedRef.current && nextStatus !== 'synced') {
-        setSyncStatus('idle');
-      }
-    }
-  }, [fetchLatestRoomState, getExpectedHostTime, sendVidCoreCommand, requestPlayerStatus, currentSeason, currentEpisode]);
 
   const saveProgressRef = useRef(saveProgress);
   saveProgressRef.current = saveProgress;
@@ -870,6 +1228,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       if (typeof parsed.currentTime === 'number' && !isNaN(parsed.currentTime) && parsed.currentTime >= 0) {
         progressRef.current = parsed.currentTime;
         setLocalProgress(parsed.currentTime);
+        lastTimeupdateAtRef.current = Date.now();
       }
 
       if (typeof parsed.duration === 'number' && !isNaN(parsed.duration) && parsed.duration > 0) {
@@ -896,6 +1255,55 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         statusResolversRef.current.clear();
       }
 
+      // Measure loadLatency & trigger post-load correctTo('join') for non-host Watch Party loads
+      if (
+        roomRef.current &&
+        !isHostRef.current &&
+        selectedServerRef.current === 'server2'
+      ) {
+        const measureMode = pendingLoadMeasureRef.current;
+        const shouldMeasure =
+          (measureMode === 'reload' && parsed.name === 'timeupdate') ||
+          (measureMode === 'join' &&
+            (parsed.name === 'timeupdate' || parsed.name === 'playerstatus'));
+
+        if (shouldMeasure) {
+          if (iframeLoadStartMsRef.current !== null) {
+            const loadSec = Math.max(0, (Date.now() - iframeLoadStartMsRef.current) / 1000);
+            loadLatencyRef.current = clampLatency(
+              loadLatencyRef.current * 0.3 + loadSec * 0.7
+            );
+            saveSyncLatencies({
+              seekLatencyShort: seekLatencyShortRef.current,
+              seekLatencyLong: seekLatencyLongRef.current,
+              loadLatency: loadLatencyRef.current,
+            });
+            console.debug('[sync]', {
+              reason: `${measureMode}_loaded`,
+              loadSec: Number(loadSec.toFixed(2)),
+              loadLatency: Number(loadLatencyRef.current.toFixed(2)),
+            });
+          }
+          pendingLoadMeasureRef.current = null;
+        }
+
+        const correctMode = pendingLoadCorrectRef.current;
+        const shouldCorrectAfterLoad =
+          (correctMode === 'reload' && parsed.name === 'timeupdate') ||
+          (correctMode === 'join' &&
+            (parsed.name === 'timeupdate' || parsed.name === 'playerstatus'));
+
+        if (shouldCorrectAfterLoad) {
+          pendingLoadCorrectRef.current = null;
+          if (hasJoinedPlaybackRef.current && !isSyncingRef.current) {
+            void correctToRef.current('join', {
+              allowReload: correctMode !== 'reload',
+              showBadge: correctMode === 'reload',
+            });
+          }
+        }
+      }
+
       if (parsed.name === 'ended' && selectedServerRef.current === 'server2') {
         const data = buildProgressDataFromRefs();
         const endedKey = getMediaKey(data);
@@ -911,18 +1319,22 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
       const activeRoom = roomRef.current;
       if (activeRoom && selectedServerRef.current === 'server2') {
-        const currentOrProgress =
-          typeof parsed.currentTime === 'number' && !isNaN(parsed.currentTime) && parsed.currentTime >= 0
-            ? parsed.currentTime
-            : progressRef.current;
+        const hasMsgTime =
+          typeof parsed.currentTime === 'number' &&
+          !isNaN(parsed.currentTime) &&
+          parsed.currentTime >= 0;
 
         if (isHostRef.current) {
-          if (parsed.name === 'play') {
-            sendHostPlayback('play', currentOrProgress);
-          } else if (parsed.name === 'pause') {
-            sendHostPlayback('pause', currentOrProgress);
-          } else if (parsed.name === 'seeked') {
-            sendHostPlayback('seek', currentOrProgress);
+          if (parsed.name === 'play' || parsed.name === 'pause' || parsed.name === 'seeked') {
+            const action = parsed.name === 'seeked' ? 'seek' : parsed.name;
+            if (hasMsgTime) {
+              sendHostPlayback(action, parsed.currentTime!);
+            } else {
+              void getFreshHostTime().then((freshTime) => {
+                if (!isMountedRef.current || !roomRef.current || !isHostRef.current) return;
+                sendHostPlayback(action, freshTime);
+              });
+            }
           }
         } else {
           // Non-host members never broadcast playback events
@@ -957,7 +1369,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [autoNext, activeType, currentSeason, currentEpisode, seasonDetails, details, sendHostPlayback, sendVidCoreCommand, buildProgressDataFromRefs]);
+  }, [autoNext, activeType, currentSeason, currentEpisode, seasonDetails, details, sendHostPlayback, sendVidCoreCommand, buildProgressDataFromRefs, getFreshHostTime]);
 
   // Initialize localProgress and ref correctly when startTime or episode changes
   useEffect(() => {
@@ -1069,7 +1481,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const effectiveStartTime = syncStartTime !== null ? syncStartTime : startTime;
   const startAtParam = effectiveStartTime > 0 ? `&startAt=${Math.floor(effectiveStartTime)}` : '';
   const vidCoreAutoPlay = isNonHostMember
-    ? (syncAutoPlay ?? Boolean(room?.state.playing))
+    ? syncAutoPlay
       ? 'true'
       : 'false'
     : 'true';
@@ -1080,6 +1492,20 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     : (activeType === 'movie'
         ? `${VIDCORE_ORIGIN}/movie/${activeTmdbId}?autoPlay=${vidCoreAutoPlay}&theme=E50914${startAtParam}`
         : `${VIDCORE_ORIGIN}/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}?autoPlay=${vidCoreAutoPlay}&theme=E50914${startAtParam}`);
+
+  useEffect(() => {
+    if (!isNonHostMember || selectedServer !== 'server2') {
+      iframeLoadStartMsRef.current = null;
+      pendingLoadMeasureRef.current = null;
+      pendingLoadCorrectRef.current = null;
+      return;
+    }
+    const mode = nextLoadModeRef.current;
+    nextLoadModeRef.current = 'join';
+    iframeLoadStartMsRef.current = Date.now();
+    pendingLoadMeasureRef.current = mode;
+    pendingLoadCorrectRef.current = mode;
+  }, [playerUrl, syncNonce, isNonHostMember, selectedServer]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
