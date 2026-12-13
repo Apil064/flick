@@ -10,9 +10,10 @@ interface CarouselProps {
   onItemClick: (item: any) => void;
   limit?: number;
   viewAllPath?: string;
+  compact?: boolean;
 }
 
-export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemClick, limit, viewAllPath }) => {
+export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemClick, limit, viewAllPath, compact = false }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showLeft, setShowLeft] = useState(false);
   const [showRight, setShowRight] = useState(true);
@@ -102,13 +103,13 @@ export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemCl
 
   if (!items || items.length === 0) {
     return (
-      <div className="py-6 px-6 md:px-16 overflow-hidden">
-        <div className="flex items-center justify-between mb-6">
+      <div className={`${compact ? 'py-4' : 'py-6'} px-6 md:px-16 overflow-hidden`}>
+        <div className={`flex items-center justify-between ${compact ? 'mb-4' : 'mb-6'}`}>
           <div className="h-8 w-48 bg-white/5 animate-pulse rounded-lg" />
         </div>
         <div className="flex gap-4">
           {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="flex-shrink-0 w-44 md:w-56 aspect-[2/3] bg-white/5 animate-pulse rounded-2xl" />
+            <div key={i} className={`flex-shrink-0 ${compact ? 'w-[105px] md:w-[135px]' : 'w-44 md:w-56'} aspect-[2/3] bg-white/5 animate-pulse rounded-2xl`} />
           ))}
         </div>
       </div>
@@ -118,15 +119,15 @@ export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemCl
   return (
     <div 
       ref={containerRef} 
-      className="relative group/carousel py-6 px-6 md:px-16 overflow-hidden"
+      className={`relative group/carousel ${compact ? 'py-4' : 'py-6'} px-6 md:px-16 overflow-hidden`}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => {
         setIsHovered(false);
         setIsDragging(false);
       }}
     >
-      <div className="flex items-center justify-between mb-6">
-        <h2 className="text-xl md:text-3xl font-black tracking-tighter uppercase italic text-white/90">{title}</h2>
+      <div className={`flex items-center justify-between ${compact ? 'mb-4' : 'mb-6'}`}>
+        <h2 className={`${compact ? 'text-lg md:text-2xl' : 'text-xl md:text-3xl'} font-black tracking-tighter uppercase italic text-white/90`}>{title}</h2>
         {viewAllPath && (
           <Link
             to={viewAllPath}
@@ -161,7 +162,7 @@ export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemCl
         >
           {displayItems.map((item) => (
             <div key={item.id} className="snap-start flex-shrink-0">
-              <MovieCard item={item} type={type} onClick={() => onItemClick(item)} />
+              <MovieCard item={item} type={type} compact={compact} onClick={() => onItemClick(item)} />
             </div>
           ))}
         </div>

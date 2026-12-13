@@ -23,7 +23,7 @@ export const Home: React.FC = () => {
   const { data: actionMovies } = useByGenreName('action');
   const { data: comedyMovies } = useByGenreName('comedy');
   const { data: recommendationsData } = useRecommendations();
-  const recommendationRows = recommendationsData?.rows || [];
+  const recommendedRow = recommendationsData?.rows?.[0];
 
   const handleItemClick = (item: any, type: 'movie' | 'tv') => {
     // If item has tmdb_id (from history), use it as the id
@@ -66,15 +66,15 @@ export const Home: React.FC = () => {
       <div className="relative z-10 -mt-6 md:-mt-12 space-y-12">
         {isSignedIn && <ContinueWatching onPlay={handleDirectPlay} />}
 
-        {isSignedIn && recommendationRows.length > 0 && recommendationRows.map((row: any) => (
+        {isSignedIn && recommendedRow && recommendedRow.items?.length > 0 && (
           <Carousel
-            key={row.title}
-            title={row.title}
-            items={row.items}
-            type={row.items?.[0]?.media_type === 'tv' ? 'tv' : 'movie'}
+            title="Recommended for you"
+            items={recommendedRow.items}
+            type={recommendedRow.items[0]?.media_type === 'tv' ? 'tv' : 'movie'}
             onItemClick={(item) => handleItemClick(item, item.media_type === 'tv' ? 'tv' : 'movie')}
+            compact
           />
-        ))}
+        )}
         
         <Top10Carousel
           title="Top 10 Movies"

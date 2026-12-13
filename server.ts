@@ -710,6 +710,13 @@ async function startServer() {
     .catch((err) => {
       console.error("Failed to initialize database tables:", err);
     });
+
+  // Build MiniSearch index on startup (and schedule 24h refresh) in background
+  import("./src/services/tmdb.service")
+    .then(({ initSearchIndex }) => initSearchIndex())
+    .catch((err) => {
+      console.error("Failed to initialize search index:", err);
+    });
 }
 
 startServer().catch((err) => {

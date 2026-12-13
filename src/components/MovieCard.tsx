@@ -8,9 +8,10 @@ interface MovieCardProps {
   item: any;
   type: 'movie' | 'tv';
   onClick: () => void;
+  compact?: boolean;
 }
 
-export const MovieCard: React.FC<MovieCardProps> = ({ item, type, onClick }) => {
+export const MovieCard: React.FC<MovieCardProps> = ({ item, type, onClick, compact = false }) => {
   const { isSignedIn } = useUser();
   const { data: watchlist } = useWatchlist();
   const { mutate: addToWatchlist } = useAddToWatchlist();
@@ -45,7 +46,7 @@ export const MovieCard: React.FC<MovieCardProps> = ({ item, type, onClick }) => 
     <motion.div
       whileHover={{ scale: 1.08 }}
       transition={{ duration: 0.3, ease: 'easeOut' }}
-      className="relative w-[140px] md:w-[180px] aspect-[2/3] rounded-lg overflow-hidden cursor-pointer group shadow-lg bg-bg-secondary"
+      className={`relative ${compact ? 'w-[105px] md:w-[135px]' : 'w-[140px] md:w-[180px]'} aspect-[2/3] rounded-lg overflow-hidden cursor-pointer group shadow-lg bg-bg-secondary`}
       onClick={onClick}
     >
       <img
@@ -72,10 +73,10 @@ export const MovieCard: React.FC<MovieCardProps> = ({ item, type, onClick }) => 
       </button>
 
       {/* Hover Overlay */}
-      <div className="absolute inset-0 bg-gradient-to-t from-black via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4">
+      <div className={`absolute inset-0 bg-gradient-to-t from-black via-black/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end ${compact ? 'p-3' : 'p-4'}`}>
         <div className="flex items-center justify-center absolute inset-0">
-          <div className="w-12 h-12 rounded-full bg-accent-red flex items-center justify-center scale-0 group-hover:scale-100 transition-transform duration-300 delay-75">
-            <Play className="w-6 h-6 text-white fill-white ml-1" />
+          <div className={`${compact ? 'w-10 h-10' : 'w-12 h-12'} rounded-full bg-accent-red flex items-center justify-center scale-0 group-hover:scale-100 transition-transform duration-300 delay-75`}>
+            <Play className={`${compact ? 'w-5 h-5' : 'w-6 h-6'} text-white fill-white ml-1`} />
           </div>
         </div>
 

@@ -1,6 +1,9 @@
 import axios from 'axios';
 import Redis from 'ioredis';
 import dotenv from 'dotenv';
+import zlib from 'zlib';
+import readline from 'readline';
+import MiniSearch, { type SearchResult } from 'minisearch';
 
 dotenv.config();
 
@@ -146,18 +149,32 @@ const mapResult = (m: any) => {
 const SEARCH_POOL_CACHE_KEY = 'search_candidate_pool_v1';
 const SEARCH_POOL_TTL_SECONDS = 6 * 3600; // 6 hours
 const SEARCH_QUERY_TTL_SECONDS = 5 * 60;  // 5 minutes
-
-type SearchMatchType = 'exact' | 'prefix' | 'word_prefix' | 'contains' | 'typo' | 'tmdb' | 'none';
+const SEARCH_INDEX_REFRESH_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_INDEX_TITLES = 60_000;
+const DAILY_EXPORT_MIN_POPULARITY = 8;
 
 interface PoolEntry {
   item: any;
   normTitle: string;
 }
 
+interface SearchIndexDoc {
+  key: string;
+  id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  popularity: number;
+}
+
 let cachedPoolEntries: PoolEntry[] | null = null;
 let cachedPoolExpiresAt = 0;
 let candidatePoolInFlight: Promise<PoolEntry[]> | null = null;
 const smartSearchMemoryCache = new Map<string, { expiresAt: number; data: any }>();
+
+let miniSearchIndex: MiniSearch<SearchIndexDoc> | null = null;
+let poolItemByKey = new Map<string, any>();
+let searchIndexBuildPromise: Promise<void> | null = null;
+let searchIndexRefreshTimer: NodeJS.Timeout | null = null;
 
 function normalizeSearchText(input: string): string {
   return String(input || '')
@@ -169,105 +186,113 @@ function normalizeSearchText(input: string): string {
     .trim();
 }
 
-function damerauLevenshtein(a: string, b: string): number {
-  const lenA = a.length;
-  const lenB = b.length;
-  if (lenA === 0) return lenB;
-  if (lenB === 0) return lenA;
+const processSearchTerm = (term: string): string | null => {
+  const normalized = term
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  return normalized.length > 0 ? normalized : null;
+};
 
-  const dp: number[][] = Array.from({ length: lenA + 1 }, () =>
-    new Array<number>(lenB + 1).fill(0)
-  );
-
-  for (let i = 0; i <= lenA; i++) dp[i][0] = i;
-  for (let j = 0; j <= lenB; j++) dp[0][j] = j;
-
-  for (let i = 1; i <= lenA; i++) {
-    for (let j = 1; j <= lenB; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let val = Math.min(
-        dp[i - 1][j] + 1,
-        dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost
-      );
-      if (
-        i > 1 &&
-        j > 1 &&
-        a[i - 1] === b[j - 2] &&
-        a[i - 2] === b[j - 1]
-      ) {
-        val = Math.min(val, dp[i - 2][j - 2] + 1);
-      }
-      dp[i][j] = val;
-    }
-  }
-  return dp[lenA][lenB];
+function getYesterdayUtcDateString(): string {
+  const yesterday = new Date(Date.now() - 86_400_000);
+  const mm = String(yesterday.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(yesterday.getUTCDate()).padStart(2, '0');
+  const yyyy = yesterday.getUTCFullYear();
+  return `${mm}_${dd}_${yyyy}`;
 }
 
-function getPopularityBonus(popularity: any): number {
-  const pop = Number(popularity) || 0;
-  if (pop <= 1) return 0;
-  return Math.min(5, Math.log10(pop));
+async function streamTmdbDailyExport(
+  mediaType: 'movie' | 'tv',
+  dateStr: string,
+  minPopularity: number
+): Promise<SearchIndexDoc[]> {
+  const prefix = mediaType === 'movie' ? 'movie_ids' : 'tv_series_ids';
+  const url = `https://files.tmdb.org/p/exports/${prefix}_${dateStr}.json.gz`;
+  const docs: SearchIndexDoc[] = [];
+
+  const response = await axios.get(url, {
+    responseType: 'stream',
+    timeout: 30_000,
+  });
+
+  const gunzip = zlib.createGunzip();
+  const rawStream = response.data;
+  rawStream.on('error', (err: Error) => {
+    gunzip.destroy(err);
+  });
+
+  const input = rawStream.pipe(gunzip);
+  const rl = readline.createInterface({
+    input,
+    crlfDelay: Infinity,
+  });
+
+  for await (const line of rl) {
+    if (!line) continue;
+    let obj: any;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj || obj.id == null) continue;
+    if (obj.adult === true || obj.video === true) continue;
+
+    const popularity = Number(obj.popularity) || 0;
+    if (popularity < minPopularity) continue;
+
+    const rawTitle = mediaType === 'movie' ? obj.original_title : obj.original_name;
+    const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+    if (!title) continue;
+
+    const id = Number(obj.id);
+    if (!Number.isFinite(id)) continue;
+
+    docs.push({
+      key: `${mediaType}:${id}`,
+      id,
+      media_type: mediaType,
+      title,
+      popularity,
+    });
+  }
+
+  return docs;
 }
 
-function scoreNormalizedTitle(
-  normQuery: string,
-  normTitle: string,
-  popularity: any,
-  prefixOnly: boolean = false
-): { score: number; matchType: SearchMatchType } {
-  if (!normQuery || !normTitle) {
-    return { score: 0, matchType: 'none' };
-  }
-
-  let baseScore = 0;
-  let matchType: SearchMatchType = 'none';
-  const words = normTitle.split(' ').filter(Boolean);
-
-  if (!prefixOnly && normTitle === normQuery) {
-    baseScore = 100;
-    matchType = 'exact';
-  } else if (normTitle.startsWith(normQuery)) {
-    baseScore = !prefixOnly ? 90 : normTitle === normQuery ? 100 : 90;
-    matchType = normTitle === normQuery ? 'exact' : 'prefix';
-  } else if (words.some((word) => word.startsWith(normQuery))) {
-    baseScore = 80;
-    matchType = 'word_prefix';
-  } else if (!prefixOnly && normTitle.includes(normQuery)) {
-    baseScore = 60;
-    matchType = 'contains';
-  } else if (!prefixOnly && normQuery.length >= 4) {
-    const maxDist = normQuery.length >= 6 ? 2 : 1;
-    let bestDist = Infinity;
-
-    const titleHead = normTitle.slice(0, normQuery.length);
-    if (Math.abs(titleHead.length - normQuery.length) <= maxDist) {
-      bestDist = Math.min(bestDist, damerauLevenshtein(normQuery, titleHead));
-    }
-
-    for (const word of words) {
-      if (Math.abs(word.length - normQuery.length) > maxDist) continue;
-      const dist = damerauLevenshtein(normQuery, word);
-      if (dist < bestDist) {
-        bestDist = dist;
-        if (bestDist === 0) break;
-      }
-    }
-
-    if (bestDist <= maxDist) {
-      baseScore = 50 - 10 * bestDist;
-      matchType = 'typo';
-    }
-  }
-
-  if (baseScore <= 0) {
-    return { score: 0, matchType: 'none' };
-  }
-
+function toSearchCardItem(details: any, mediaType: 'movie' | 'tv') {
+  if (!details || details.id == null || !details.poster_url) return null;
   return {
-    score: baseScore + getPopularityBonus(popularity),
-    matchType,
+    id: details.id,
+    title: details.title,
+    description: details.description,
+    poster_url: details.poster_url,
+    backdrop_url: details.backdrop_url,
+    genre: details.genre ?? details.genre_ids,
+    genre_ids: details.genre_ids ?? details.genre,
+    rating: details.rating,
+    vote_count: details.vote_count ?? 0,
+    release_year: details.release_year,
+    popularity_score: details.popularity_score,
+    created_at: details.created_at,
+    media_type: details.media_type === 'tv' ? 'tv' : details.media_type === 'movie' ? 'movie' : mediaType,
   };
+}
+
+function isTypoMatchForSuggestion(normQuery: string, title: string): boolean {
+  if (!normQuery || normQuery.length < 4 || !title) return false;
+  const normTitle = normalizeSearchText(title);
+  if (!normTitle) return false;
+  if (normTitle.includes(normQuery)) return false;
+
+  const queryWords = normQuery.split(' ').filter(Boolean);
+  const titleWords = normTitle.split(' ').filter(Boolean);
+  const allWordsMatchPrefix = queryWords.every((qw) =>
+    titleWords.some((tw) => tw.startsWith(qw))
+  );
+  return !allWordsMatchPrefix;
 }
 
 async function getSearchCandidatePool(): Promise<PoolEntry[]> {
@@ -357,6 +382,126 @@ async function getSearchCandidatePool(): Promise<PoolEntry[]> {
   })();
 
   return candidatePoolInFlight;
+}
+
+export async function refreshSearchIndex(): Promise<void> {
+  if (searchIndexBuildPromise) {
+    return searchIndexBuildPromise;
+  }
+
+  searchIndexBuildPromise = (async () => {
+    try {
+      const dateStr = getYesterdayUtcDateString();
+      const [movieExportRes, tvExportRes, poolRes] = await Promise.allSettled([
+        streamTmdbDailyExport('movie', dateStr, DAILY_EXPORT_MIN_POPULARITY),
+        streamTmdbDailyExport('tv', dateStr, DAILY_EXPORT_MIN_POPULARITY),
+        getSearchCandidatePool(),
+      ]);
+
+      if (movieExportRes.status === 'rejected') {
+        console.warn(
+          `[SearchIndex] Failed to load TMDB movie export (${dateStr}):`,
+          movieExportRes.reason?.message || movieExportRes.reason
+        );
+      }
+      if (tvExportRes.status === 'rejected') {
+        console.warn(
+          `[SearchIndex] Failed to load TMDB TV export (${dateStr}):`,
+          tvExportRes.reason?.message || tvExportRes.reason
+        );
+      }
+      if (poolRes.status === 'rejected') {
+        console.warn(
+          '[SearchIndex] Failed to load candidate pool:',
+          poolRes.reason?.message || poolRes.reason
+        );
+      }
+
+      const docsByKey = new Map<string, SearchIndexDoc>();
+      const newPoolItemByKey = new Map<string, any>();
+
+      const addExportDocs = (rows: SearchIndexDoc[]) => {
+        for (const doc of rows) {
+          const existing = docsByKey.get(doc.key);
+          if (!existing || doc.popularity > existing.popularity) {
+            docsByKey.set(doc.key, doc);
+          }
+        }
+      };
+
+      if (movieExportRes.status === 'fulfilled') {
+        addExportDocs(movieExportRes.value);
+      }
+      if (tvExportRes.status === 'fulfilled') {
+        addExportDocs(tvExportRes.value);
+      }
+
+      if (poolRes.status === 'fulfilled') {
+        for (const entry of poolRes.value) {
+          const item = entry.item;
+          if (!item || item.id == null) continue;
+          const mediaType: 'movie' | 'tv' = item.media_type === 'tv' ? 'tv' : 'movie';
+          const id = Number(item.id);
+          if (!Number.isFinite(id)) continue;
+          const key = `${mediaType}:${id}`;
+          newPoolItemByKey.set(key, item);
+
+          const title = typeof item.title === 'string' ? item.title.trim() : '';
+          if (!title) continue;
+          const pop = Number(item.popularity_score) || 0;
+          const existing = docsByKey.get(key);
+          docsByKey.set(key, {
+            key,
+            id,
+            media_type: mediaType,
+            title, // prefer localized title from candidate pool
+            popularity: existing ? Math.max(existing.popularity, pop) : pop,
+          });
+        }
+      }
+
+      let docs = Array.from(docsByKey.values());
+      if (docs.length > MAX_INDEX_TITLES) {
+        docs.sort((a, b) => b.popularity - a.popularity);
+        docs = docs.slice(0, MAX_INDEX_TITLES);
+      }
+
+      const index = new MiniSearch<SearchIndexDoc>({
+        idField: 'key',
+        fields: ['title'],
+        storeFields: ['id', 'media_type', 'popularity', 'title'],
+        processTerm: processSearchTerm,
+      });
+
+      if (docs.length > 0) {
+        await index.addAllAsync(docs, { chunkSize: 2500 });
+      }
+
+      miniSearchIndex = index;
+      poolItemByKey = newPoolItemByKey;
+      smartSearchMemoryCache.clear();
+
+      console.log(`[SearchIndex] Indexed ${index.documentCount} titles`);
+    } catch (error: any) {
+      console.error('[SearchIndex] Unexpected error building index:', error?.message || error);
+    } finally {
+      searchIndexBuildPromise = null;
+    }
+  })();
+
+  return searchIndexBuildPromise;
+}
+
+export function initSearchIndex(): Promise<void> {
+  if (!searchIndexRefreshTimer) {
+    searchIndexRefreshTimer = setInterval(() => {
+      refreshSearchIndex().catch((err) => {
+        console.error('[SearchIndex] 24h refresh failed:', err?.message || err);
+      });
+    }, SEARCH_INDEX_REFRESH_MS);
+    searchIndexRefreshTimer.unref();
+  }
+  return refreshSearchIndex();
 }
 
 async function fetchPagedTmdb(
@@ -732,7 +877,7 @@ export const tmdbService = {
       return memEntry.data;
     }
 
-    const queryCacheKey = `search_smart_${normQuery}`;
+    const queryCacheKey = `search_smart_v2_${normQuery}`;
     const cached = await cache.get(queryCacheKey);
     if (cached) {
       try {
@@ -749,111 +894,173 @@ export const tmdbService = {
       }
     }
 
+    if (!miniSearchIndex) {
+      await initSearchIndex();
+    }
+
     const tmdb = getTmdb();
     const queryWords = normQuery.split(' ').filter(Boolean);
-    const prefixOnly = normQuery.length <= 2;
 
-    const fullTmdbPromise =
+    const tmdbMultiPromise =
       normQuery.length >= 3
         ? tmdb.get('/search/multi', { params: { query: normQuery, page: 1 } })
         : Promise.resolve({ data: { results: [] } });
 
-    const poolPromise = getSearchCandidatePool();
+    // Run MiniSearch synchronously
+    let rawHits: SearchResult[] = [];
+    const andMatchKeys = new Set<string>();
 
-    const prefixTmdbQuery = queryWords.length >= 2 ? queryWords.slice(0, -1).join(' ') : '';
-    const prefixTmdbPromise =
-      prefixTmdbQuery.length >= 1
-        ? tmdb.get('/search/multi', { params: { query: prefixTmdbQuery, page: 1 } })
-        : Promise.resolve({ data: { results: [] } });
-
-    const [fullRes, poolRes, prefixRes] = await Promise.allSettled([
-      fullTmdbPromise,
-      poolPromise,
-      prefixTmdbPromise,
-    ]);
-
-    const mergedMap = new Map<string, { item: any; normTitle: string; fromTmdb: boolean }>();
-
-    const addTmdbRows = (rows: any[]) => {
-      for (const raw of rows) {
-        if (!raw || raw.id == null) continue;
-        const mapped = mapResult(raw);
-        if (mapped.media_type !== 'movie' && mapped.media_type !== 'tv') continue;
-        if (!mapped.poster_url) continue;
-        const key = `${mapped.media_type}:${mapped.id}`;
-        const existing = mergedMap.get(key);
-        if (existing) {
-          existing.fromTmdb = true;
-        } else {
-          mergedMap.set(key, {
-            item: mapped,
-            normTitle: normalizeSearchText(mapped.title || ''),
-            fromTmdb: true,
-          });
+    if (miniSearchIndex) {
+      if (queryWords.length >= 2) {
+        const andHits = miniSearchIndex.search(query, {
+          prefix: true,
+          fuzzy: 0.2,
+          combineWith: 'AND',
+        });
+        for (const h of andHits) {
+          andMatchKeys.add(`${h.media_type}:${h.id}`);
         }
-      }
-    };
-
-    if (fullRes.status === 'fulfilled') {
-      addTmdbRows(fullRes.value.data?.results || []);
-    }
-
-    if (prefixRes.status === 'fulfilled') {
-      addTmdbRows(prefixRes.value.data?.results || []);
-    }
-
-    if (poolRes.status === 'fulfilled') {
-      for (const entry of poolRes.value) {
-        const { score } = scoreNormalizedTitle(
-          normQuery,
-          entry.normTitle,
-          entry.item.popularity_score,
-          prefixOnly
-        );
-        if (score <= 0) continue;
-        const key = `${entry.item.media_type}:${entry.item.id}`;
-        if (!mergedMap.has(key)) {
-          mergedMap.set(key, {
-            item: entry.item,
-            normTitle: entry.normTitle,
-            fromTmdb: false,
-          });
-        }
-      }
-    }
-
-    const scoredResults: Array<{ item: any; score: number; matchType: SearchMatchType }> = [];
-
-    for (const candidate of mergedMap.values()) {
-      const { score, matchType } = scoreNormalizedTitle(
-        normQuery,
-        candidate.normTitle,
-        candidate.item.popularity_score,
-        prefixOnly
-      );
-
-      if (score > 0) {
-        scoredResults.push({ item: candidate.item, score, matchType });
-      } else if (candidate.fromTmdb) {
-        scoredResults.push({
-          item: candidate.item,
-          score: 20 + getPopularityBonus(candidate.item.popularity_score),
-          matchType: 'tmdb',
+        rawHits =
+          andHits.length >= 5
+            ? andHits
+            : miniSearchIndex.search(query, {
+                prefix: true,
+                fuzzy: 0.2,
+                combineWith: 'OR',
+              });
+      } else {
+        rawHits = miniSearchIndex.search(query, {
+          prefix: true,
+          fuzzy: 0.2,
         });
       }
     }
 
-    scoredResults.sort((a, b) => b.score - a.score);
-    const top40 = scoredResults.slice(0, 40);
-    const best = top40[0];
+    const top40Hits = rawHits
+      .map((hit) => {
+        const mediaType: 'movie' | 'tv' = hit.media_type === 'tv' ? 'tv' : 'movie';
+        const id = Number(hit.id);
+        const pop = Math.max(1, Number(hit.popularity) || 1);
+        const boostedScore = hit.score * (1 + Math.log10(pop) / 4);
+        return {
+          key: `${mediaType}:${id}`,
+          id,
+          mediaType,
+          boostedScore,
+          title: typeof hit.title === 'string' ? hit.title : '',
+          isAndMatch: andMatchKeys.has(`${mediaType}:${id}`),
+        };
+      })
+      .filter((h) => Number.isFinite(h.id))
+      .sort((a, b) => {
+        if (a.isAndMatch !== b.isAndMatch) return a.isAndMatch ? -1 : 1;
+        return b.boostedScore - a.boostedScore;
+      })
+      .slice(0, 40);
+
+    // Load full display data for MiniSearch top 40 in batches of 5 (reusing cached pool or getDetails)
+    const resolveMiniHitsPromise = (async () => {
+      const resolvedByKey = new Map<string, any>();
+      const missingHits: typeof top40Hits = [];
+
+      for (const hit of top40Hits) {
+        const poolItem = poolItemByKey.get(hit.key);
+        if (poolItem && poolItem.poster_url) {
+          resolvedByKey.set(hit.key, poolItem);
+        } else {
+          missingHits.push(hit);
+        }
+      }
+
+      for (let i = 0; i < missingHits.length; i += 5) {
+        const batch = missingHits.slice(i, i + 5);
+        const settled = await Promise.allSettled(
+          batch.map((h) => this.getDetails(h.mediaType, String(h.id)))
+        );
+        settled.forEach((res, idx) => {
+          if (res.status !== 'fulfilled') return;
+          const hit = batch[idx];
+          const card = toSearchCardItem(res.value, hit.mediaType);
+          if (card) {
+            resolvedByKey.set(hit.key, card);
+          }
+        });
+      }
+
+      return top40Hits
+        .map((hit) => {
+          const item = resolvedByKey.get(hit.key);
+          if (!item) return null;
+          return { ...hit, item };
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    })();
+
+    const [miniResolvedRes, tmdbRes] = await Promise.allSettled([
+      resolveMiniHitsPromise,
+      tmdbMultiPromise,
+    ]);
+
+    const miniEntries = miniResolvedRes.status === 'fulfilled' ? miniResolvedRes.value : [];
+    const tmdbItems: any[] = [];
+    if (tmdbRes.status === 'fulfilled') {
+      for (const raw of tmdbRes.value.data?.results || []) {
+        if (!raw || raw.id == null) continue;
+        const mapped = mapResult(raw);
+        if (mapped.media_type !== 'movie' && mapped.media_type !== 'tv') continue;
+        if (!mapped.poster_url) continue;
+        tmdbItems.push(mapped);
+      }
+    }
+
+    // Merge, dedupe, and rank MiniSearch hits first when they have a high score
+    const highMiniThreshold = queryWords.length >= 2 ? 4.0 : 2.0;
+    const isHighMiniHit = (entry: (typeof miniEntries)[number]) =>
+      entry.isAndMatch || entry.boostedScore >= highMiniThreshold;
+
+    const mergedResults: any[] = [];
+    const seenKeys = new Set<string>();
+    let firstIsFromMini = false;
+
+    const pushUnique = (item: any, fromMini: boolean) => {
+      const mediaType = item.media_type === 'tv' ? 'tv' : 'movie';
+      const key = `${mediaType}:${item.id}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      if (mergedResults.length === 0) {
+        firstIsFromMini = fromMini;
+      }
+      mergedResults.push(item);
+    };
+
+    for (const entry of miniEntries) {
+      if (isHighMiniHit(entry)) {
+        pushUnique(entry.item, true);
+      }
+    }
+
+    for (const item of tmdbItems) {
+      pushUnique(item, false);
+    }
+
+    for (const entry of miniEntries) {
+      if (!isHighMiniHit(entry)) {
+        pushUnique(entry.item, true);
+      }
+    }
+
+    const finalResults = mergedResults.slice(0, 40);
+    const best = finalResults[0];
     const suggestion =
-      best && best.matchType === 'typo' && best.item?.title ? String(best.item.title) : null;
+      firstIsFromMini && best?.title && isTypoMatchForSuggestion(normQuery, String(best.title))
+        ? String(best.title)
+        : null;
 
     const response = {
       page: 1,
-      results: top40.map((entry) => entry.item),
+      results: finalResults,
       total_pages: 1,
-      total_results: top40.length,
+      total_results: finalResults.length,
       suggestion,
     };
 
@@ -946,7 +1153,7 @@ export const tmdbService = {
 
   async getCachedUserRecommendations(userId: string): Promise<{ rows: Array<{ title: string; items: any[] }> } | null> {
     if (!userId) return null;
-    const cacheKey = `user_recommendations_v1_${userId}`;
+    const cacheKey = `user_recommendations_v2_${userId}`;
     const cached = await cache.get(cacheKey);
     if (!cached) return null;
     try {
@@ -1048,7 +1255,6 @@ export const tmdbService = {
     }
 
     const candidatesMap = new Map<string, CandidateRecord>();
-    const perSeedCandidates = new Map<string, Map<string, number>>();
 
     const registerCandidates = (
       seedKey: string,
@@ -1056,12 +1262,6 @@ export const tmdbService = {
       items: any[],
       multiplier: number
     ) => {
-      let seedCandMap = perSeedCandidates.get(seedKey);
-      if (!seedCandMap) {
-        seedCandMap = new Map<string, number>();
-        perSeedCandidates.set(seedKey, seedCandMap);
-      }
-
       for (const raw of items) {
         if (!raw || raw.id == null) continue;
         if (!raw.poster_url) continue;
@@ -1095,11 +1295,6 @@ export const tmdbService = {
         const prevSeedMult = cand.seedMultipliers.get(seedKey) || 0;
         if (multiplier > prevSeedMult) {
           cand.seedMultipliers.set(seedKey, multiplier);
-        }
-
-        const prevMapMult = seedCandMap.get(candKey) || 0;
-        if (multiplier > prevMapMult) {
-          seedCandMap.set(candKey, multiplier);
         }
       }
     };
@@ -1135,48 +1330,68 @@ export const tmdbService = {
       cand.score = seedScore + 0.5 * genreOverlap + voteTerm;
     }
 
-    const rows: Array<{ title: string; items: any[] }> = [];
-    const usedInSeedRows = new Set<string>();
+    // Merge all candidates, sort by score, and interleave top 30:
+    // - no more than 3 items in a row sharing the same first genre id
+    // - at most 12 items that came from any single seed
+    const remaining = Array.from(candidatesMap.values()).sort((a, b) => b.score - a.score);
+    const picked: CandidateRecord[] = [];
+    const seedCounts = new Map<string, number>();
 
-    // Row 1 & Row 2: "Because you watched <seed title>" for top 2 seeds
-    for (const entry of seedDataList.slice(0, 2)) {
-      if (!entry.seedTitle) continue;
-      const seedKey = `${entry.seed.media_type}:${entry.seed.tmdb_id}`;
-      const candMap = perSeedCandidates.get(seedKey);
-      if (!candMap || candMap.size === 0) continue;
+    const getFirstGenreId = (item: any): number | null => {
+      const first = Array.isArray(item.genre_ids)
+        ? item.genre_ids[0]
+        : Array.isArray(item.genre)
+        ? item.genre[0]
+        : null;
+      const num = Number(first);
+      return Number.isFinite(num) && num > 0 ? num : null;
+    };
 
-      const rowCands = Array.from(candMap.keys())
-        .map((candKey) => candidatesMap.get(candKey)!)
-        .filter(Boolean)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 20);
+    const wouldViolateGenreStreak = (firstGenreId: number | null): boolean => {
+      if (firstGenreId === null || picked.length < 3) return false;
+      const len = picked.length;
+      return (
+        getFirstGenreId(picked[len - 1].item) === firstGenreId &&
+        getFirstGenreId(picked[len - 2].item) === firstGenreId &&
+        getFirstGenreId(picked[len - 3].item) === firstGenreId
+      );
+    };
 
-      if (rowCands.length >= 5) {
-        rows.push({
-          title: `Because you watched ${entry.seedTitle}`,
-          items: rowCands.map((c) => c.item),
-        });
-        for (const c of rowCands) {
-          usedInSeedRows.add(c.key);
+    const wouldExceedSeedCap = (cand: CandidateRecord): boolean => {
+      for (const seedKey of cand.seedMultipliers.keys()) {
+        if ((seedCounts.get(seedKey) || 0) >= 12) {
+          return true;
         }
+      }
+      return false;
+    };
+
+    while (picked.length < 30 && remaining.length > 0) {
+      let chosenIndex = -1;
+      for (let i = 0; i < remaining.length; i++) {
+        const cand = remaining[i];
+        if (wouldExceedSeedCap(cand)) continue;
+        if (wouldViolateGenreStreak(getFirstGenreId(cand.item))) continue;
+        chosenIndex = i;
+        break;
+      }
+
+      if (chosenIndex === -1) break;
+
+      const [chosen] = remaining.splice(chosenIndex, 1);
+      picked.push(chosen);
+      for (const seedKey of chosen.seedMultipliers.keys()) {
+        seedCounts.set(seedKey, (seedCounts.get(seedKey) || 0) + 1);
       }
     }
 
-    // Row 3: "Recommended for you" (top 20 overall by score, not already in the rows above)
-    const overallCands = Array.from(candidatesMap.values())
-      .filter((c) => !usedInSeedRows.has(c.key))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 20);
-
-    if (overallCands.length >= 5) {
-      rows.push({
-        title: 'Recommended for you',
-        items: overallCands.map((c) => c.item),
-      });
-    }
+    const rows: Array<{ title: string; items: any[] }> =
+      picked.length >= 8
+        ? [{ title: 'Recommended for you', items: picked.map((c) => c.item) }]
+        : [];
 
     const result = { rows };
-    await cache.set(`user_recommendations_v1_${userId}`, result, USER_RECS_TTL_SECONDS);
+    await cache.set(`user_recommendations_v2_${userId}`, result, USER_RECS_TTL_SECONDS);
     return result;
   },
 };
