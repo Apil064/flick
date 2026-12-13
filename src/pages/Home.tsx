@@ -73,6 +73,7 @@ export const Home: React.FC = () => {
             type={recommendedRow.items[0]?.media_type === 'tv' ? 'tv' : 'movie'}
             onItemClick={(item) => handleItemClick(item, item.media_type === 'tv' ? 'tv' : 'movie')}
             compact
+            className="mt-12"
           />
         )}
         

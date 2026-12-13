@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Search, Bookmark, Menu, X, Bell } from 'lucide-react';
+import { Search, Bookmark, Menu, X, ShieldBan } from 'lucide-react';
 import { UserButton, useUser, SignInButton } from '@clerk/clerk-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { SearchPage } from '../pages/SearchPage';
@@ -10,6 +10,8 @@ export const Navbar: React.FC = () => {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [isAdBlockOpen, setIsAdBlockOpen] = useState(false);
+  const adBlockRef = useRef<HTMLDivElement>(null);
   const { isSignedIn, user } = useUser();
   const location = useLocation();
 
@@ -20,6 +22,29 @@ export const Navbar: React.FC = () => {
     window.addEventListener('scroll', handleScroll);
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
+
+  useEffect(() => {
+    if (!isAdBlockOpen) return;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      if (adBlockRef.current && !adBlockRef.current.contains(e.target as Node)) {
+        setIsAdBlockOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsAdBlockOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isAdBlockOpen]);
 
   const navLinks = [
     { name: 'Home', path: '/' },
@@ -62,6 +87,43 @@ export const Navbar: React.FC = () => {
           >
             <Search className="w-5 h-5" />
           </button>
+
+          <div ref={adBlockRef} className="relative flex items-center">
+            <button
+              type="button"
+              onClick={() => setIsAdBlockOpen((prev) => !prev)}
+              aria-label="Block ads"
+              aria-expanded={isAdBlockOpen}
+              className="p-2 hover:bg-white/10 rounded-full transition-colors"
+            >
+              <ShieldBan className="w-5 h-5" />
+            </button>
+
+            <AnimatePresence>
+              {isAdBlockOpen && (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.95, y: 8 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.95, y: 8 }}
+                  transition={{ duration: 0.16 }}
+                  className="fixed right-4 top-20 md:absolute md:top-full md:right-0 md:mt-3 w-72 max-w-[calc(100vw-2rem)] bg-bg-secondary/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl p-4 z-[120]"
+                >
+                  <p className="text-sm text-white/90 leading-relaxed">
+                    Want to block ads and pop-ups across this site? Add an ad blocker extension to your browser for an uninterrupted experience.
+                  </p>
+                  <a
+                    href="https://chromewebstore.google.com/search/ad%20blocker"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setIsAdBlockOpen(false)}
+                    className="mt-4 block w-full text-center px-4 py-2.5 bg-[#E50914] hover:bg-[#f6121d] text-white text-xs font-bold rounded-xl transition-colors"
+                  >
+                    Get an ad blocker
+                  </a>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
 
           <Link
             to="/watchlist"

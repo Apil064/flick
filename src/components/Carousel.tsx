@@ -11,9 +11,10 @@ interface CarouselProps {
   limit?: number;
   viewAllPath?: string;
   compact?: boolean;
+  className?: string;
 }
 
-export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemClick, limit, viewAllPath, compact = false }) => {
+export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemClick, limit, viewAllPath, compact = false, className = '' }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showLeft, setShowLeft] = useState(false);
   const [showRight, setShowRight] = useState(true);
@@ -119,7 +120,7 @@ export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemCl
   return (
     <div 
       ref={containerRef} 
-      className={`relative group/carousel ${compact ? 'py-4' : 'py-6'} px-6 md:px-16 overflow-hidden`}
+      className={`relative group/carousel ${compact ? 'py-4' : 'py-6'} px-6 md:px-16 overflow-hidden ${className}`.trim()}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => {
         setIsHovered(false);
@@ -127,7 +128,7 @@ export const Carousel: React.FC<CarouselProps> = ({ title, items, type, onItemCl
       }}
     >
       <div className={`flex items-center justify-between ${compact ? 'mb-4' : 'mb-6'}`}>
-        <h2 className={`${compact ? 'text-lg md:text-2xl' : 'text-xl md:text-3xl'} font-black tracking-tighter uppercase italic text-white/90`}>{title}</h2>
+        <h2 className={`${compact ? 'text-[15px] md:text-[22px]' : 'text-xl md:text-3xl'} font-black tracking-tighter uppercase italic text-white/90`}>{title}</h2>
         {viewAllPath && (
           <Link
             to={viewAllPath}

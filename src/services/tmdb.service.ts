@@ -9,6 +9,12 @@ dotenv.config();
 
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 
+const MIN_VOTES = 25;
+const MIN_POPULARITY = 20;
+const LOOSE_MIN_VOTES = 5;
+const LOOSE_MIN_POPULARITY = 8;
+const FUTURE_DAYS = 30;
+
 export interface PagedResult<T = any> {
   results: T[];
   page: number;
@@ -128,6 +134,13 @@ const mapResult = (m: any) => {
   const genreIds = Array.isArray(m.genre_ids)
     ? m.genre_ids
     : (Array.isArray(m.genres) ? m.genres.map((g: any) => g.id) : undefined);
+  const releaseDate = m.release_date || m.first_air_date || '';
+  const runtime =
+    typeof m.runtime === 'number'
+      ? m.runtime
+      : Array.isArray(m.episode_run_time) && typeof m.episode_run_time[0] === 'number'
+      ? m.episode_run_time[0]
+      : undefined;
 
   return {
     id: m.id,
@@ -139,19 +152,22 @@ const mapResult = (m: any) => {
     genre_ids: genreIds,
     rating: m.vote_average,
     vote_count: m.vote_count ?? 0,
-    release_year: (m.release_date || m.first_air_date || '').split('-')[0],
+    release_date: releaseDate,
+    release_year: releaseDate.split('-')[0],
     popularity_score: m.popularity,
+    adult: Boolean(m.adult),
+    ...(runtime !== undefined ? { runtime } : {}),
     created_at: new Date().toISOString(),
     media_type: m.media_type || (m.title ? 'movie' : 'tv')
   };
 };
 
-const SEARCH_POOL_CACHE_KEY = 'search_candidate_pool_v1';
+const SEARCH_POOL_CACHE_KEY = 'search_candidate_pool_v2';
 const SEARCH_POOL_TTL_SECONDS = 6 * 3600; // 6 hours
 const SEARCH_QUERY_TTL_SECONDS = 5 * 60;  // 5 minutes
 const SEARCH_INDEX_REFRESH_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_INDEX_TITLES = 60_000;
-const DAILY_EXPORT_MIN_POPULARITY = 8;
+const DAILY_EXPORT_MIN_POPULARITY = LOOSE_MIN_POPULARITY;
 
 interface PoolEntry {
   item: any;
@@ -274,11 +290,54 @@ function toSearchCardItem(details: any, mediaType: 'movie' | 'tv') {
     genre_ids: details.genre_ids ?? details.genre,
     rating: details.rating,
     vote_count: details.vote_count ?? 0,
+    release_date: details.release_date || '',
     release_year: details.release_year,
     popularity_score: details.popularity_score,
+    adult: Boolean(details.adult),
+    ...(typeof details.runtime === 'number' ? { runtime: details.runtime } : {}),
     created_at: details.created_at,
     media_type: details.media_type === 'tv' ? 'tv' : details.media_type === 'movie' ? 'movie' : mediaType,
   };
+}
+
+function passesSearchQualityFilter(item: any, normQuery: string): boolean {
+  if (!item || item.id == null) return false;
+  if (item.media_type !== 'movie' && item.media_type !== 'tv') return false;
+  if (!item.poster_url) return false;
+  if (item.adult === true) return false;
+
+  const overview = String(item.description ?? item.overview ?? '').trim();
+  if (!overview) return false;
+
+  const releaseDate = String(item.release_date || '').trim();
+  if (!releaseDate) return false;
+  const releaseTime = Date.parse(releaseDate);
+  if (!Number.isFinite(releaseTime)) return false;
+  const maxFutureTime = Date.now() + FUTURE_DAYS * 24 * 60 * 60 * 1000;
+  if (releaseTime > maxFutureTime) return false;
+
+  const genreIds: number[] = Array.isArray(item.genre_ids)
+    ? item.genre_ids.map(Number)
+    : Array.isArray(item.genre)
+    ? item.genre.map(Number)
+    : [];
+  const runtime = typeof item.runtime === 'number' ? item.runtime : null;
+  if (genreIds.includes(99) && runtime !== null && runtime > 0 && runtime < 40) {
+    return false;
+  }
+
+  const normTitle = normalizeSearchText(item.title || '');
+  const isExactOrPrefix =
+    Boolean(normQuery) &&
+    Boolean(normTitle) &&
+    (normTitle === normQuery || normTitle.startsWith(normQuery));
+
+  const minVotes = isExactOrPrefix ? LOOSE_MIN_VOTES : MIN_VOTES;
+  const minPop = isExactOrPrefix ? LOOSE_MIN_POPULARITY : MIN_POPULARITY;
+  const voteCount = Number(item.vote_count) || 0;
+  const popularity = Number(item.popularity_score ?? item.popularity) || 0;
+
+  return voteCount >= minVotes || popularity >= minPop;
 }
 
 function isTypoMatchForSuggestion(normQuery: string, title: string): boolean {
@@ -450,12 +509,15 @@ export async function refreshSearchIndex(): Promise<void> {
           if (!title) continue;
           const pop = Number(item.popularity_score) || 0;
           const existing = docsByKey.get(key);
+          const mergedPop = existing ? Math.max(existing.popularity, pop) : pop;
+          if (mergedPop < LOOSE_MIN_POPULARITY) continue;
+
           docsByKey.set(key, {
             key,
             id,
             media_type: mediaType,
             title, // prefer localized title from candidate pool
-            popularity: existing ? Math.max(existing.popularity, pop) : pop,
+            popularity: mergedPop,
           });
         }
       }
@@ -614,7 +676,12 @@ export const tmdbService = {
   async getDetails(type: 'movie' | 'tv', id: string) {
     const cacheKey = `${type}_${id}_details`;
     const cached = await cache.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (parsed && parsed.release_date !== undefined) {
+        return parsed;
+      }
+    }
 
     try {
       const tmdb = getTmdb();
@@ -850,9 +917,15 @@ export const tmdbService = {
       const { data } = await tmdb.get('/search/multi', {
         params: { query, page }
       });
+      const normQuery = normalizeSearchText(query);
+      const mapped = (data.results || []).map(mapResult);
+      const filtered = mapped.filter((item: any) => passesSearchQualityFilter(item, normQuery));
+      console.debug(
+        `[SearchMulti] query="${query}" filtered=${mapped.length - filtered.length} kept=${filtered.length}`
+      );
       return {
         ...data,
-        results: (data.results || []).map(mapResult)
+        results: filtered
       };
     } catch (error: any) {
       console.error(`❌ TMDB searchMulti (${query}) error:`, error.response?.data || error.message);
@@ -877,7 +950,7 @@ export const tmdbService = {
       return memEntry.data;
     }
 
-    const queryCacheKey = `search_smart_v2_${normQuery}`;
+    const queryCacheKey = `search_smart_v3_${normQuery}`;
     const cached = await cache.get(queryCacheKey);
     if (cached) {
       try {
@@ -940,12 +1013,13 @@ export const tmdbService = {
       .map((hit) => {
         const mediaType: 'movie' | 'tv' = hit.media_type === 'tv' ? 'tv' : 'movie';
         const id = Number(hit.id);
-        const pop = Math.max(1, Number(hit.popularity) || 1);
+        const pop = Math.max(Number(hit.popularity) || 0, 1);
         const boostedScore = hit.score * (1 + Math.log10(pop) / 4);
         return {
           key: `${mediaType}:${id}`,
           id,
           mediaType,
+          rawScore: hit.score,
           boostedScore,
           title: typeof hit.title === 'string' ? hit.title : '',
           isAndMatch: andMatchKeys.has(`${mediaType}:${id}`),
@@ -965,7 +1039,7 @@ export const tmdbService = {
 
       for (const hit of top40Hits) {
         const poolItem = poolItemByKey.get(hit.key);
-        if (poolItem && poolItem.poster_url) {
+        if (poolItem && poolItem.poster_url && poolItem.release_date !== undefined) {
           resolvedByKey.set(hit.key, poolItem);
         } else {
           missingHits.push(hit);
@@ -987,13 +1061,29 @@ export const tmdbService = {
         });
       }
 
-      return top40Hits
+      let filteredMiniCount = 0;
+      const keptEntries = top40Hits
         .map((hit) => {
           const item = resolvedByKey.get(hit.key);
-          if (!item) return null;
-          return { ...hit, item };
+          if (!item) {
+            filteredMiniCount += 1;
+            return null;
+          }
+          if (!passesSearchQualityFilter(item, normQuery)) {
+            filteredMiniCount += 1;
+            return null;
+          }
+          const pop = Math.max(Number(item.popularity_score) || 0, 1);
+          const boostedScore = hit.rawScore * (1 + Math.log10(pop) / 4);
+          return { ...hit, boostedScore, item };
         })
-        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        .sort((a, b) => {
+          if (a.isAndMatch !== b.isAndMatch) return a.isAndMatch ? -1 : 1;
+          return b.boostedScore - a.boostedScore;
+        });
+
+      return { keptEntries, filteredMiniCount };
     })();
 
     const [miniResolvedRes, tmdbRes] = await Promise.allSettled([
@@ -1001,14 +1091,19 @@ export const tmdbService = {
       tmdbMultiPromise,
     ]);
 
-    const miniEntries = miniResolvedRes.status === 'fulfilled' ? miniResolvedRes.value : [];
+    const miniEntries = miniResolvedRes.status === 'fulfilled' ? miniResolvedRes.value.keptEntries : [];
+    const miniFilteredCount = miniResolvedRes.status === 'fulfilled' ? miniResolvedRes.value.filteredMiniCount : 0;
+
     const tmdbItems: any[] = [];
+    let tmdbFilteredCount = 0;
     if (tmdbRes.status === 'fulfilled') {
       for (const raw of tmdbRes.value.data?.results || []) {
         if (!raw || raw.id == null) continue;
         const mapped = mapResult(raw);
-        if (mapped.media_type !== 'movie' && mapped.media_type !== 'tv') continue;
-        if (!mapped.poster_url) continue;
+        if (!passesSearchQualityFilter(mapped, normQuery)) {
+          tmdbFilteredCount += 1;
+          continue;
+        }
         tmdbItems.push(mapped);
       }
     }
@@ -1050,6 +1145,10 @@ export const tmdbService = {
     }
 
     const finalResults = mergedResults.slice(0, 40);
+    console.debug(
+      `[SearchSmart] query="${query}" filtered=${miniFilteredCount + tmdbFilteredCount} kept=${finalResults.length}`
+    );
+
     const best = finalResults[0];
     const suggestion =
       firstIsFromMini && best?.title && isTypoMatchForSuggestion(normQuery, String(best.title))
