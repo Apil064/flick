@@ -116,17 +116,17 @@ export const Hero: React.FC<HeroProps> = ({ items, onItemClick }) => {
           <img
             src={currentItem.backdrop_url}
             alt={currentItem.title}
-            className="w-full h-full object-cover pointer-events-none"
+            className="w-full h-full object-cover object-[50%_25%] pointer-events-none"
             referrerPolicy="no-referrer"
           />
           <div className="absolute inset-0 hero-gradient pointer-events-none" />
 
-          <div className="absolute inset-0 flex flex-col justify-end px-6 md:px-16 pt-20 pb-16 md:pb-24 pointer-events-none">
+          <div className="absolute inset-0 flex flex-col justify-end px-6 md:px-16 pt-20 pb-12 md:pb-16 pointer-events-none">
             <motion.div
               initial={{ y: 20, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
               transition={{ delay: 0.3, duration: 0.8 }}
-              className="max-w-2xl space-y-4 pointer-events-auto"
+              className="max-w-2xl space-y-3 pointer-events-auto"
             >
               <div className="flex items-center gap-2 mb-1">
                 <span className="px-2 py-0.5 bg-accent-red text-[9px] font-black uppercase rounded tracking-widest">
@@ -143,11 +143,11 @@ export const Hero: React.FC<HeroProps> = ({ items, onItemClick }) => {
                 <img
                   src={logoUrl}
                   alt={currentItem.title}
-                  className="h-16 md:h-28 max-w-[280px] md:max-w-[380px] object-contain drop-shadow-2xl"
+                  className="h-12 md:h-20 max-w-[280px] md:max-w-[300px] object-contain drop-shadow-2xl"
                   referrerPolicy="no-referrer"
                 />
               ) : (
-                <h1 className="text-3xl md:text-5xl font-black tracking-tighter leading-[0.95] text-shadow-lg text-white">
+                <h1 className="text-2xl md:text-4xl font-black tracking-tighter leading-[0.95] text-shadow-lg text-white">
                   {currentItem.title}
                 </h1>
               )}
@@ -160,21 +160,21 @@ export const Hero: React.FC<HeroProps> = ({ items, onItemClick }) => {
                 ))}
               </div>
 
-              <p className="text-xs md:text-sm text-text-secondary font-medium max-w-lg line-clamp-3 text-shadow-lg opacity-80 leading-relaxed">
+              <p className="text-xs text-text-secondary font-medium max-w-md line-clamp-2 text-shadow-lg opacity-80 leading-relaxed">
                 {currentItem.description}
               </p>
 
               <div className="flex flex-wrap gap-3 pt-2">
                 <button
                   onClick={() => onItemClick(currentItem, currentType)}
-                  className="px-6 py-2.5 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-2 group shadow-lg"
+                  className="px-5 py-2 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-2 group shadow-lg"
                 >
                   <Play className="w-4 h-4 fill-black" />
                   <span className="tracking-tighter text-xs uppercase">PLAY NOW</span>
                 </button>
                 <button
                   onClick={() => onItemClick(currentItem, currentType)}
-                  className="px-6 py-2.5 bg-bg-secondary/40 backdrop-blur-xl text-white font-black rounded-full hover:bg-white/10 transition-all border border-white/10 flex items-center justify-center gap-2 shadow-lg"
+                  className="px-5 py-2 bg-bg-secondary/40 backdrop-blur-xl text-white font-black rounded-full hover:bg-white/10 transition-all border border-white/10 flex items-center justify-center gap-2 shadow-lg"
                 >
                   <Info className="w-4 h-4" />
                   <span className="tracking-tighter text-xs uppercase">MORE INFO</span>
