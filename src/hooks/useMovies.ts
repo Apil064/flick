@@ -1,4 +1,4 @@
-import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useInfiniteQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { useAuth } from '@clerk/clerk-react';
 import { API } from '../lib/api';
 
@@ -157,11 +157,15 @@ export const useBrowseInfinite = (category: string, params: BrowseParams) => {
   });
 };
 
-export const useMovieSearch = (query: string) => useQuery({
-  queryKey: ['search', query],
-  queryFn: () => API.get(`search?q=${encodeURIComponent(query)}`).then(r => r.data),
-  enabled: !!query && query.length > 2,
-});
+export const useMovieSearch = (query: string) => {
+  const trimmed = query.trim();
+  return useQuery({
+    queryKey: ['search', trimmed],
+    queryFn: () => API.get(`search?q=${encodeURIComponent(trimmed)}`).then(r => r.data),
+    enabled: trimmed.length >= 1,
+    placeholderData: keepPreviousData,
+  });
+};
 
 export const useByGenre = (type: 'movie' | 'tv', genreId: string) => useQuery({
   queryKey: ['genre', type, genreId],

@@ -34,7 +34,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
   const trimmedQuery = query.trim();
   useDocumentTitle(trimmedQuery ? `Search: ${trimmedQuery}` : null);
 
-  const { data: searchResults, isLoading } = useMovieSearch(debouncedQuery);
+  const { data: searchResults, isLoading, isFetching, isPlaceholderData } = useMovieSearch(debouncedQuery);
   const { data: trending } = useTrending('all');
 
   // Filter trending to only movies and tv too
@@ -42,6 +42,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
 
   // Filter search results: only movies, tv shows, documentaries
   const filteredResults = (searchResults?.results || []).filter(isAllowedResult);
+  const suggestion: string | null = searchResults?.suggestion || null;
 
   const handleItemClick = (item: any) => {
     setSelectedItem(item);
@@ -49,13 +50,19 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
   };
 
   const updateQuery = useCallback(
-    debounce((q: string) => setDebouncedQuery(q), 300),
+    debounce((q: string) => setDebouncedQuery(q), 200),
     []
   );
 
   useEffect(() => {
     updateQuery(query);
   }, [query, updateQuery]);
+
+  useEffect(() => {
+    return () => {
+      updateQuery.cancel();
+    };
+  }, [updateQuery]);
 
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
@@ -65,9 +72,12 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
     return () => window.removeEventListener('keydown', handleEsc);
   }, [onClose]);
 
-  const hasQuery = query.trim().length > 0;
+  const hasQuery = trimmedQuery.length > 0;
+  const isCaughtUp = debouncedQuery.trim() === trimmedQuery;
   const hasResults = filteredResults.length > 0;
-  const searchDone = !isLoading && hasQuery && debouncedQuery === query.trim();
+  const searchDone = hasQuery && isCaughtUp && !isLoading && !isFetching && !isPlaceholderData;
+  const showSuggestion = Boolean(hasQuery && isCaughtUp && !isPlaceholderData && suggestion);
+  const showSkeletons = hasQuery && !hasResults && (isLoading || isFetching || !isCaughtUp);
 
   return (
     <motion.div
@@ -145,17 +155,34 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
           {/* Search Results */}
           {hasQuery && (
             <div className="space-y-6">
+              {/* Typo suggestion */}
+              {showSuggestion && suggestion && (
+                <p className="text-sm text-text-secondary">
+                  Did you mean{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateQuery.cancel();
+                      setQuery(suggestion);
+                      setDebouncedQuery(suggestion);
+                    }}
+                    className="text-white font-bold underline decoration-accent-red underline-offset-4 hover:text-accent-red transition-colors cursor-pointer"
+                  >
+                    {suggestion}
+                  </button>
+                  ?
+                </p>
+              )}
+
               {/* Result count label */}
-              {!isLoading && searchDone && (
+              {searchDone && hasResults && (
                 <p className="text-sm text-text-secondary font-medium">
-                  {hasResults
-                    ? `${filteredResults.length} result${filteredResults.length !== 1 ? 's' : ''} for "${debouncedQuery}"`
-                    : null}
+                  {`${filteredResults.length} result${filteredResults.length !== 1 ? 's' : ''} for "${debouncedQuery}"`}
                 </p>
               )}
 
               {/* Loading skeletons */}
-              {isLoading && (
+              {showSkeletons && (
                 <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-6">
                   {Array.from({ length: 12 }).map((_, i) => (
                     <div key={i} className="aspect-[2/3] bg-bg-secondary animate-pulse rounded-xl" />
@@ -164,7 +191,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
               )}
 
               {/* Results grid */}
-              {!isLoading && hasResults && (
+              {hasResults && (
                 <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-6">
                   {filteredResults.map((item: any) => (
                     <div

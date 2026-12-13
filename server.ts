@@ -554,8 +554,17 @@ async function startServer() {
       res.status(429).json({ error: 'rate_limited' });
     },
   });
+  const searchLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 1000, // higher limit for prefix-aware typeahead search
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({ error: 'rate_limited' });
+    },
+  });
   app.use("/api/user", limiter);
-  app.use("/api/search", limiter);
+  app.use("/api/search", searchLimiter);
 
   // API Routes
   app.use("/api/movies", movieRoutes);
@@ -566,9 +575,18 @@ async function startServer() {
   // Search endpoint
   app.get("/api/search", async (req, res) => {
     try {
-      const { q, page } = req.query;
+      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      if (!q) {
+        return res.json({
+          page: 1,
+          results: [],
+          total_pages: 0,
+          total_results: 0,
+          suggestion: null,
+        });
+      }
       const { tmdbService } = await import("./src/services/tmdb.service");
-      const data = await tmdbService.searchMulti(q as string, Number(page) || 1);
+      const data = await tmdbService.searchSmart(q);
       res.json(data);
     } catch (error) {
       res.status(500).json({ error: "Failed to search" });
