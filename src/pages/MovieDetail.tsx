@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { X, Play, Plus, Star, Clock, Calendar, ChevronLeft, ChevronRight, Check, Users, RotateCcw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useMovieCredits, useRelated, useAddToWatchlist, useRemoveFromWatchlist, useWatchlist, useTVSeason, useWatchHistory } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
+import { isFinished } from '../utils/watchProgress';
 import { EmbedPlayer } from '../components/EmbedPlayer';
 import { useUser } from '@clerk/clerk-react';
 import { useWatchParty } from '../context/WatchPartyContext';
@@ -52,6 +54,27 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
   const { data: seasonDetails } = useTVSeason(itemId, activeSeason);
   const { data: watchlist } = useWatchlist();
   const { data: watchHistory } = useWatchHistory();
+
+  const matchingHistory = (watchHistory || [])
+    .filter((entry: any) => String(entry.tmdb_id) === String(itemId))
+    .sort((a: any, b: any) => {
+      const ta = new Date(a.last_watched || 0).getTime();
+      const tb = new Date(b.last_watched || 0).getTime();
+      return tb - ta;
+    });
+  const latestSaved = matchingHistory[0];
+  const savedProgressSec = Math.max(0, Number(latestSaved?.progress_seconds) || 0);
+  const savedDurationSec = Math.max(0, Number(latestSaved?.duration_seconds) || 0);
+  const savedIsFinished = Boolean(latestSaved && isFinished(savedProgressSec, savedDurationSec));
+  const hasSavedProgress = Boolean(latestSaved && savedProgressSec > 0 && !savedIsFinished);
+  const savedSeason = type === 'tv' ? Math.max(1, Number(latestSaved?.season) || 1) : 1;
+  const savedEpisode = type === 'tv' ? Math.max(1, Number(latestSaved?.episode) || 1) : 1;
+
+  const { data: savedSeasonDetails } = useTVSeason(
+    itemId,
+    type === 'tv' && latestSaved ? savedSeason : 0
+  );
+
   const { mutate: addToWatchlist } = useAddToWatchlist();
   const { mutate: removeFromWatchlist } = useRemoveFromWatchlist();
 
@@ -144,24 +167,48 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
     });
   };
 
+  const detailDocName = item?.title || item?.name || details?.title;
+  const detailDocYear = item?.release_year || details?.release_year;
+  useDocumentTitle(
+    detailDocName
+      ? detailDocYear
+        ? `${detailDocName} (${detailDocYear})`
+        : detailDocName
+      : null
+  );
+
   // Early return AFTER all hooks
   if (!item) return null;
 
   const isInWatchlist = watchlist?.some((w: any) => String(w.tmdb_id) === String(item.id));
 
-  const matchingHistory = (watchHistory || [])
-    .filter((entry: any) => String(entry.tmdb_id) === String(itemId))
-    .sort((a: any, b: any) => {
-      const ta = new Date(a.last_watched || 0).getTime();
-      const tb = new Date(b.last_watched || 0).getTime();
-      return tb - ta;
-    });
-  const latestSaved = matchingHistory[0];
-  const savedProgressSec = Math.max(0, Number(latestSaved?.progress_seconds) || 0);
-  const savedDurationSec = Math.max(0, Number(latestSaved?.duration_seconds) || 0);
-  const hasSavedProgress = Boolean(latestSaved && savedProgressSec > 0);
-  const savedSeason = type === 'tv' ? Math.max(1, Number(latestSaved?.season) || 1) : 1;
-  const savedEpisode = type === 'tv' ? Math.max(1, Number(latestSaved?.episode) || 1) : 1;
+  let nextTvEpisode: { season: number; episode: number } | null = null;
+  if (type === 'tv' && savedIsFinished) {
+    const savedSeasonInfo = details?.seasons?.find(
+      (s: any) => Number(s.season_number) === savedSeason
+    );
+    const hasNextInSameSeason =
+      Boolean(
+        savedSeasonDetails?.episodes?.some(
+          (e: any) => Number(e.episode_number) === savedEpisode + 1
+        )
+      ) || (Number(savedSeasonInfo?.episode_count) || 0) > savedEpisode;
+
+    if (hasNextInSameSeason) {
+      nextTvEpisode = { season: savedSeason, episode: savedEpisode + 1 };
+    } else if (Array.isArray(details?.seasons)) {
+      const nextSeason = details.seasons
+        .filter(
+          (s: any) =>
+            Number(s.season_number) > savedSeason &&
+            (s.episode_count === undefined || Number(s.episode_count) > 0)
+        )
+        .sort((a: any, b: any) => Number(a.season_number) - Number(b.season_number))[0];
+      if (nextSeason) {
+        nextTvEpisode = { season: Number(nextSeason.season_number), episode: 1 };
+      }
+    }
+  }
 
   const formatTimeLeft = (progressSec: number, durationSec: number): string => {
     if (durationSec <= 0) return '';
@@ -342,6 +389,26 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ item, type, onClose, o
                     START OVER
                   </button>
                 </>
+              ) : savedIsFinished ? (
+                type === 'tv' && nextTvEpisode ? (
+                  <button
+                    onClick={() => handleWatchNow(nextTvEpisode.season, nextTvEpisode.episode, 0)}
+                    className="flex-1 md:flex-none px-10 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl whitespace-nowrap"
+                  >
+                    <Play className="w-6 h-6 fill-black group-hover:scale-110 transition-transform" />
+                    <span className="tabular-nums">
+                      NEXT EPISODE · S{nextTvEpisode.season}·E{nextTvEpisode.episode}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => handleWatchNow(1, 1, 0)}
+                    className="flex-1 md:flex-none px-10 py-4 bg-white text-black font-black rounded-full hover:bg-zinc-200 transition-all flex items-center justify-center gap-3 group shadow-xl whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-5 h-5 group-hover:-rotate-45 transition-transform" />
+                    WATCH AGAIN
+                  </button>
+                )
               ) : (
                 <button
                   onClick={() => handleWatchNow()}

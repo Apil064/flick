@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useTrending, usePopular, useTopRated, useByGenre } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { Carousel } from '../components/Carousel';
 import { MovieDetail } from './MovieDetail';
 import { AnimatePresence, motion } from 'motion/react';
@@ -16,6 +17,7 @@ const GENRES = [
 ];
 
 export const Movies: React.FC = () => {
+  useDocumentTitle('Movies');
   const [selectedItem, setSelectedItem] = useState<any>(null);
   const [activeGenre, setActiveGenre] = useState(GENRES[0]);
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import { useWatchlist, useRemoveFromWatchlist } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { MovieCard } from '../components/MovieCard';
 import { MovieDetail } from './MovieDetail';
 import { AnimatePresence } from 'motion/react';
@@ -8,6 +9,7 @@ import { Link } from 'react-router-dom';
 import { useUser } from '@clerk/clerk-react';
 
 export const Watchlist: React.FC = () => {
+  useDocumentTitle('My Watchlist');
   const { isSignedIn } = useUser();
   const { data: watchlist, isLoading } = useWatchlist();
   const { mutate: remove } = useRemoveFromWatchlist();

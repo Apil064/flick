@@ -438,6 +438,22 @@ async function startServer() {
       });
     });
 
+    socket.on("get_room_state", (payload: { roomId?: string }, callback) => {
+      if (typeof callback !== "function") return;
+      const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
+      const room = rooms.get(normalizedId);
+      const clientId = String(socket.data.clientId || "");
+      if (!room || !clientId || !room.members.some((m) => m.id === clientId)) {
+        callback({ ok: false, error: "Not a member of this room" });
+        return;
+      }
+      callback({
+        ok: true,
+        state: room.state,
+        serverNow: Date.now(),
+      });
+    });
+
     socket.on("chat_message", (payload: { roomId?: string; text?: string }) => {
       const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
       const room = rooms.get(normalizedId);

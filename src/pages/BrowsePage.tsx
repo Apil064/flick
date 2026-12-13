@@ -3,6 +3,7 @@ import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { AnimatePresence } from 'motion/react';
 import { ArrowLeft, Loader2, AlertCircle, Film } from 'lucide-react';
 import { useBrowseInfinite } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { MovieCard } from '../components/MovieCard';
 import { MovieDetail } from './MovieDetail';
 
@@ -122,6 +123,7 @@ export const BrowsePage: React.FC = () => {
   }, [data]);
 
   const pageTitle = formatBrowseTitle(category, inferredType, genre, customTitle);
+  useDocumentTitle(pageTitle);
 
   const handleItemClick = (item: any, type: 'movie' | 'tv' = inferredType) => {
     const normalizedItem = {

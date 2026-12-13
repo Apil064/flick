@@ -53,18 +53,21 @@ router.get('/continue-watching', async (req, res) => {
   try {
     // @ts-ignore
     const userId = req.auth.userId;
-    // Most recent unfinished entry per title, then sorted newest-first across titles
+    // Pick most recent entry per title first, then filter out finished titles
     const result = await query(
       `SELECT * FROM (
          SELECT DISTINCT ON (tmdb_id) *
          FROM watch_history
          WHERE user_id = $1
-           AND (
-             duration_seconds = 0
-             OR progress_seconds < duration_seconds * 0.95
-           )
          ORDER BY tmdb_id, last_watched DESC
-       ) AS latest_unfinished
+       ) AS latest_per_title
+       WHERE NOT (
+         duration_seconds > 0
+         AND (
+           progress_seconds >= duration_seconds * 0.92
+           OR (duration_seconds >= 1200 AND duration_seconds - progress_seconds <= 300)
+         )
+       )
        ORDER BY last_watched DESC
        LIMIT 20`,
       [userId]
@@ -80,12 +83,25 @@ router.post('/progress', async (req, res) => {
   try {
     // @ts-ignore
     const userId = req.auth.userId;
-    const { tmdb_id, media_type, title, poster_path, backdrop_path, season, episode, progress_seconds, duration_seconds } = req.body;
+    const {
+      tmdb_id,
+      media_type,
+      title,
+      poster_path,
+      backdrop_path,
+      season,
+      episode,
+      progress_seconds,
+      duration_seconds,
+      completed,
+    } = req.body;
     
     const s = Math.max(0, Math.floor(Number(season) || 0));
     const e = Math.max(0, Math.floor(Number(episode) || 0));
-    const p = Math.max(0, Math.floor(Number(progress_seconds) || 0));
     const d = Math.max(0, Math.floor(Number(duration_seconds) || 0));
+    const p = completed === true && d > 0
+      ? d
+      : Math.max(0, Math.floor(Number(progress_seconds) || 0));
 
     await query(
       `INSERT INTO watch_history (

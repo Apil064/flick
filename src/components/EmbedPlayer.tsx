@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server, Users, RefreshCw } from 'lucide-react';
+import { X, ChevronLeft, List, Play, ChevronRight, Search, ToggleLeft as Toggle, ToggleRight, Maximize, Minimize, Server, Users, RefreshCw, Check } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieDetails, useTVSeason, useSaveProgress } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useWatchParty } from '../context/WatchPartyContext';
 import { WatchPartyPanel } from './WatchPartyPanel';
+import { isFinished } from '../utils/watchProgress';
 
 const VIDCORE_ORIGIN = 'https://vidcore.io';
 
@@ -46,13 +48,34 @@ function parseVidCoreMessage(msg: any): ParsedVidCoreEvent | null {
 
   if (
     typeof msg.type === 'string' &&
-    ['timeupdate', 'play', 'pause', 'seeked', 'ended'].includes(msg.type)
+    ['timeupdate', 'play', 'pause', 'seeked', 'ended', 'playerstatus'].includes(msg.type)
   ) {
-    const data = msg.data && typeof msg.data === 'object' ? msg.data : {};
+    const data = msg.data && typeof msg.data === 'object' ? msg.data : msg;
     return {
       name: msg.type,
       currentTime: typeof data.currentTime === 'number' ? data.currentTime : undefined,
       duration: typeof data.duration === 'number' ? data.duration : undefined,
+      playing:
+        typeof data.playing === 'boolean'
+          ? data.playing
+          : typeof data.paused === 'boolean'
+            ? !data.paused
+            : undefined,
+    };
+  }
+
+  if (msg.event === 'playerstatus') {
+    const data = msg.data && typeof msg.data === 'object' ? msg.data : msg;
+    return {
+      name: 'playerstatus',
+      currentTime: typeof data.currentTime === 'number' ? data.currentTime : undefined,
+      duration: typeof data.duration === 'number' ? data.duration : undefined,
+      playing:
+        typeof data.playing === 'boolean'
+          ? data.playing
+          : typeof data.paused === 'boolean'
+            ? !data.paused
+            : undefined,
     };
   }
 
@@ -94,6 +117,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     sendHostTime,
     subscribeHostPlayback,
     subscribeHostTime,
+    fetchLatestRoomState,
     getExpectedHostTime,
   } = useWatchParty();
 
@@ -113,6 +137,8 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     }
     return null;
   });
+  const [syncAutoPlay, setSyncAutoPlay] = useState<boolean | null>(null);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced'>('idle');
   const [syncNonce, setSyncNonce] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -136,13 +162,38 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const activePosterPath = inRoom && room?.state.posterPath !== undefined ? room.state.posterPath : posterPath;
   const activeBackdropPath = inRoom && room?.state.backdropPath !== undefined ? room.state.backdropPath : backdropPath;
 
+  const playerDocTitle = activeTitle
+    ? inRoom
+      ? `Watch Party · ${activeTitle}`
+      : activeType === 'tv'
+        ? `Watching ${activeTitle} · S${currentSeason}E${currentEpisode}`
+        : `Watching ${activeTitle}`
+    : null;
+  useDocumentTitle(playerDocTitle);
+
   const roomRef = useRef(room);
   const isHostRef = useRef(isHost);
   const selectedServerRef = useRef(selectedServer);
   const isHostPlayingRef = useRef<boolean>(false);
+  const isPlayerPlayingRef = useRef<boolean>(false);
+  const isSyncingRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const syncedBadgeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const statusResolversRef = useRef<Set<(status: { currentTime?: number; playing?: boolean }) => void>>(new Set());
   const hasJoinedPlaybackRef = useRef<boolean>(hasJoinedPlayback);
   const isMemberDivergedRef = useRef<boolean>(isMemberDiverged);
   const suppressMemberDivergeUntilRef = useRef<number>(Date.now() + 2500);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (syncedBadgeTimerRef.current) {
+        clearTimeout(syncedBadgeTimerRef.current);
+      }
+      statusResolversRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     roomRef.current = room;
@@ -363,6 +414,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         const expected = Math.floor(getExpectedHostTime(room.state));
         setHasJoinedPlayback(false);
         setIsMemberDiverged(false);
+        setSyncAutoPlay(null);
         setSyncStartTime(expected);
         setSyncNonce((n) => n + 1);
         progressRef.current = expected;
@@ -373,6 +425,8 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     } else if (!isInRoomNow && wasInRoomRef.current) {
       setSelectedServer('server2');
       setSyncStartTime(null);
+      setSyncAutoPlay(null);
+      setSyncStatus('idle');
       setHasJoinedPlayback(true);
       setIsMemberDiverged(false);
       isHostPlayingRef.current = false;
@@ -387,6 +441,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     if (room && isHost) {
       setHasJoinedPlayback(true);
       setIsMemberDiverged(false);
+      setSyncAutoPlay(null);
       if (room.state.playing) {
         isHostPlayingRef.current = true;
       }
@@ -416,6 +471,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     }
     if (mediaChanged) {
       const expected = Math.floor(getExpectedHostTime(room.state));
+      setSyncAutoPlay(null);
       setSyncStartTime(expected);
       setSyncNonce((n) => n + 1);
       progressRef.current = expected;
@@ -433,15 +489,15 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     getExpectedHostTime,
   ]);
 
-  // Host emits host_time every 5 seconds while playing
+  // Host emits host_time every 5 seconds while playing AND while paused
   useEffect(() => {
     if (!room || !isHost) return;
-    if (isHostPlayingRef.current && selectedServerRef.current === 'server2') {
-      sendHostTime(progressRef.current, true);
+    if (selectedServerRef.current === 'server2') {
+      sendHostTime(progressRef.current, isHostPlayingRef.current);
     }
     const interval = setInterval(() => {
-      if (isHostPlayingRef.current && selectedServerRef.current === 'server2') {
-        sendHostTime(progressRef.current, true);
+      if (selectedServerRef.current === 'server2') {
+        sendHostTime(progressRef.current, isHostPlayingRef.current);
       }
     }, 5000);
     return () => clearInterval(interval);
@@ -451,18 +507,20 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   useEffect(() => {
     return subscribeHostPlayback((event) => {
       if (!roomRef.current || isHostRef.current || selectedServerRef.current !== 'server2') return;
-      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current) return;
+      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current || isSyncingRef.current) return;
 
       suppressMemberDivergeUntilRef.current = Date.now() + 2000;
       if (event.action === 'play') {
         const targetTime = Math.max(0, event.time + event.estimatedDelaySec);
         sendVidCoreCommand({ command: 'seek', time: targetTime });
         sendVidCoreCommand({ command: 'play' });
+        isPlayerPlayingRef.current = true;
         progressRef.current = targetTime;
         setLocalProgress(targetTime);
       } else if (event.action === 'pause') {
-        sendVidCoreCommand({ command: 'pause' });
         sendVidCoreCommand({ command: 'seek', time: event.time });
+        sendVidCoreCommand({ command: 'pause' });
+        isPlayerPlayingRef.current = false;
         progressRef.current = event.time;
         setLocalProgress(event.time);
       } else if (event.action === 'seek') {
@@ -473,13 +531,24 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     });
   }, [subscribeHostPlayback, sendVidCoreCommand]);
 
-  // Member: drift correction on host_time updates (> 3 seconds behind/ahead while playing)
+  // Member: drift and pause-state correction on host_time updates
   useEffect(() => {
     return subscribeHostTime((payload) => {
       if (!roomRef.current || isHostRef.current || selectedServerRef.current !== 'server2') return;
-      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current) return;
-      if (!payload.playing) return;
+      if (!hasJoinedPlaybackRef.current || isMemberDivergedRef.current || isSyncingRef.current) return;
       if (Date.now() <= suppressMemberDivergeUntilRef.current) return;
+
+      if (!payload.playing) {
+        if (isPlayerPlayingRef.current || Math.abs(progressRef.current - payload.hostTime) > 1.5) {
+          suppressMemberDivergeUntilRef.current = Date.now() + 2500;
+          sendVidCoreCommand({ command: 'seek', time: payload.hostTime });
+          sendVidCoreCommand({ command: 'pause' });
+          isPlayerPlayingRef.current = false;
+          progressRef.current = payload.hostTime;
+          setLocalProgress(payload.hostTime);
+        }
+        return;
+      }
 
       const expectedTime = getExpectedHostTime({
         ...roomRef.current.state,
@@ -498,19 +567,27 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
   const handleEpisodeChange = (s: number, e: number) => {
     if (roomRef.current && !isHostRef.current) return;
-    const duration = localDuration || (details?.episode_run_time?.[0] || 45) * 60;
-    
-    saveProgress({
-      tmdb_id: activeTmdbId,
-      media_type: activeType,
-      title: activeTitle,
-      poster_path: getCleanPath(activePosterPath || details?.poster_url),
-      backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
-      season: currentSeason,
-      episode: currentEpisode,
-      progress_seconds: Math.floor(localProgress),
-      duration_seconds: Math.floor(duration)
-    });
+    const duration = Math.floor(
+      durationRef.current || localDuration || (details?.episode_run_time?.[0] || 45) * 60
+    );
+    const progress = Math.floor(progressRef.current || localProgress);
+    const epKey = `${activeTmdbId}:${activeType}:${activeType === 'tv' ? currentSeason : 0}:${activeType === 'tv' ? currentEpisode : 0}`;
+
+    if (selectedServerRef.current !== 'server1' && endedSavedKeyRef.current !== epKey) {
+      const completed = isFinished(progress, duration);
+      saveProgress({
+        tmdb_id: activeTmdbId,
+        media_type: activeType,
+        title: activeTitle,
+        poster_path: getCleanPath(activePosterPath || details?.poster_url),
+        backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
+        season: currentSeason,
+        episode: currentEpisode,
+        progress_seconds: progress,
+        duration_seconds: duration,
+        completed,
+      });
+    }
 
     setCurrentSeason(s);
     setCurrentEpisode(e);
@@ -544,57 +621,230 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     }
   };
 
-  const handleTapToJoinPlayback = () => {
-    if (!roomRef.current) return;
-    const expected = getExpectedHostTime(roomRef.current.state);
-    suppressMemberDivergeUntilRef.current = Date.now() + 2500;
-    setHasJoinedPlayback(true);
-    setIsMemberDiverged(false);
-    sendVidCoreCommand({ command: 'seek', time: expected });
-    if (roomRef.current.state.playing) {
-      sendVidCoreCommand({ command: 'play' });
-    } else {
-      sendVidCoreCommand({ command: 'pause' });
+  const requestPlayerStatus = useCallback(
+    (timeoutMs = 1200) => {
+      return new Promise<{ currentTime?: number; playing?: boolean } | null>((resolve) => {
+        let settled = false;
+        const handler = (status: { currentTime?: number; playing?: boolean }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(status);
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          statusResolversRef.current.delete(handler);
+          resolve(null);
+        }, timeoutMs);
+        statusResolversRef.current.add(handler);
+        sendVidCoreCommand({ command: 'getStatus' });
+      });
+    },
+    [sendVidCoreCommand]
+  );
+
+  const syncToHost = useCallback(async () => {
+    if (isSyncingRef.current || !roomRef.current) return;
+
+    isSyncingRef.current = true;
+    if (syncedBadgeTimerRef.current) {
+      clearTimeout(syncedBadgeTimerRef.current);
+      syncedBadgeTimerRef.current = null;
     }
-    progressRef.current = expected;
-    setLocalProgress(expected);
+    setSyncStatus('syncing');
+    suppressMemberDivergeUntilRef.current = Date.now() + 15000;
+    if (!hasJoinedPlaybackRef.current) {
+      setHasJoinedPlayback(true);
+    }
     resetHideTimer();
+
+    let nextStatus: 'idle' | 'synced' = 'idle';
+
+    try {
+      const freshState = await fetchLatestRoomState();
+      if (!isMountedRef.current || !roomRef.current || !freshState) {
+        return;
+      }
+
+      if (freshState.type === 'tv') {
+        if (freshState.season && freshState.season !== currentSeason) {
+          setCurrentSeason(freshState.season);
+        }
+        if (freshState.episode && freshState.episode !== currentEpisode) {
+          setCurrentEpisode(freshState.episode);
+        }
+      }
+
+      const MAX_ATTEMPTS = 4;
+      let measuredLatencySec = 0;
+      let synced = false;
+      let finalTarget = getExpectedHostTime(freshState);
+
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        if (!isMountedRef.current || !roomRef.current) return;
+        suppressMemberDivergeUntilRef.current = Date.now() + 15000;
+
+        const baseTarget = getExpectedHostTime(freshState);
+        const sendTarget = freshState.playing
+          ? Math.max(0, baseTarget + measuredLatencySec)
+          : baseTarget;
+
+        const attemptStartMs = Date.now();
+        // Send seek FIRST, then play or pause (never pause before seeking)
+        sendVidCoreCommand({ command: 'seek', time: sendTarget });
+        if (freshState.playing) {
+          sendVidCoreCommand({ command: 'play' });
+          isPlayerPlayingRef.current = true;
+        } else {
+          sendVidCoreCommand({ command: 'pause' });
+          isPlayerPlayingRef.current = false;
+        }
+        progressRef.current = sendTarget;
+        setLocalProgress(sendTarget);
+
+        await new Promise((r) => setTimeout(r, 700));
+        if (!isMountedRef.current || !roomRef.current) return;
+
+        const status = await requestPlayerStatus(1200);
+        if (!isMountedRef.current || !roomRef.current) return;
+
+        const currentTarget = getExpectedHostTime(freshState);
+        finalTarget = currentTarget;
+
+        const reportedTime =
+          typeof status?.currentTime === 'number' && !Number.isNaN(status.currentTime)
+            ? status.currentTime
+            : undefined;
+        const reportedPlaying =
+          typeof status?.playing === 'boolean' ? status.playing : undefined;
+
+        if (typeof reportedTime === 'number') {
+          progressRef.current = reportedTime;
+          setLocalProgress(reportedTime);
+        }
+        if (typeof reportedPlaying === 'boolean') {
+          isPlayerPlayingRef.current = reportedPlaying;
+        }
+
+        console.debug('[resync]', {
+          attempt,
+          target: Number(currentTarget.toFixed(2)),
+          currentTime: reportedTime,
+          playing: reportedPlaying,
+          expectedPlaying: freshState.playing,
+        });
+
+        const timeDiff =
+          typeof reportedTime === 'number' ? Math.abs(reportedTime - currentTarget) : Infinity;
+        const playingMatches = reportedPlaying === freshState.playing;
+
+        if (timeDiff <= 1.5 && playingMatches) {
+          synced = true;
+          break;
+        }
+
+        if (freshState.playing) {
+          if (typeof reportedTime === 'number') {
+            const lagSec = currentTarget - reportedTime;
+            if (Math.abs(lagSec) <= 10) {
+              measuredLatencySec = Math.max(0, Math.min(5, measuredLatencySec + lagSec));
+            } else {
+              measuredLatencySec = Math.min(3, (Date.now() - attemptStartMs) / 1000);
+            }
+          } else {
+            measuredLatencySec = Math.min(3, (Date.now() - attemptStartMs) / 1000);
+          }
+        }
+
+        if (attempt < MAX_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 700));
+        }
+      }
+
+      if (!isMountedRef.current || !roomRef.current) return;
+
+      if (synced) {
+        setIsMemberDiverged(false);
+        nextStatus = 'synced';
+        setSyncStatus('synced');
+        syncedBadgeTimerRef.current = setTimeout(() => {
+          if (isMountedRef.current) {
+            setSyncStatus('idle');
+          }
+        }, 2000);
+      } else {
+        setIsMemberDiverged(false);
+        setSyncAutoPlay(Boolean(freshState.playing));
+        setSyncStartTime(Math.floor(finalTarget));
+        setSyncNonce((n) => n + 1);
+      }
+    } finally {
+      suppressMemberDivergeUntilRef.current = Date.now() + 2000;
+      isSyncingRef.current = false;
+      if (isMountedRef.current && nextStatus !== 'synced') {
+        setSyncStatus('idle');
+      }
+    }
+  }, [fetchLatestRoomState, getExpectedHostTime, sendVidCoreCommand, requestPlayerStatus, currentSeason, currentEpisode]);
+
+  const saveProgressRef = useRef(saveProgress);
+  saveProgressRef.current = saveProgress;
+
+  const progressContextRef = useRef({
+    activeTmdbId,
+    activeType,
+    currentSeason,
+    currentEpisode,
+    activeTitle,
+    activePosterPath,
+    activeBackdropPath,
+    details,
+  });
+  progressContextRef.current = {
+    activeTmdbId,
+    activeType,
+    currentSeason,
+    currentEpisode,
+    activeTitle,
+    activePosterPath,
+    activeBackdropPath,
+    details,
   };
 
-  const handleResync = () => {
-    if (!roomRef.current) return;
-    const expected = getExpectedHostTime(roomRef.current.state);
-    suppressMemberDivergeUntilRef.current = Date.now() + 2500;
-    setIsMemberDiverged(false);
-    setHasJoinedPlayback(true);
-    if (roomRef.current.state.playing) {
-      sendVidCoreCommand({ command: 'seek', time: expected });
-      sendVidCoreCommand({ command: 'play' });
-    } else {
-      sendVidCoreCommand({ command: 'pause' });
-      sendVidCoreCommand({ command: 'seek', time: expected });
-    }
-    progressRef.current = expected;
-    setLocalProgress(expected);
-    resetHideTimer();
-  };
+  const lastSavedProgressRef = useRef<{ key: string; progress: number } | null>(null);
+  const endedSavedKeyRef = useRef<string | null>(null);
+
+  const buildProgressDataFromRefs = useCallback(() => {
+    const ctx = progressContextRef.current;
+    const duration = durationRef.current || (ctx.activeType === 'movie'
+      ? (ctx.details?.runtime || 120) * 60
+      : (ctx.details?.episode_run_time?.[0] || 45) * 60);
+
+    const s = ctx.activeType === 'tv' ? ctx.currentSeason : 0;
+    const e = ctx.activeType === 'tv' ? ctx.currentEpisode : 0;
+
+    return {
+      tmdb_id: ctx.activeTmdbId,
+      media_type: ctx.activeType,
+      title: ctx.activeTitle,
+      poster_path: getCleanPath(ctx.activePosterPath || ctx.details?.poster_url),
+      backdrop_path: getCleanPath(ctx.activeBackdropPath || ctx.details?.backdrop_url),
+      season: s,
+      episode: e,
+      progress_seconds: Math.floor(progressRef.current),
+      duration_seconds: Math.floor(duration),
+    };
+  }, []);
+
+  const getMediaKey = (data: {
+    tmdb_id: any;
+    media_type: string;
+    season: number;
+    episode: number;
+  }) => `${data.tmdb_id}:${data.media_type}:${data.season}:${data.episode}`;
 
   const handleClose = () => {
-    const duration = durationRef.current || (activeType === 'movie' 
-      ? (details?.runtime || 120) * 60 
-      : (details?.episode_run_time?.[0] || 45) * 60);
-
-    saveProgress({
-      tmdb_id: activeTmdbId,
-      media_type: activeType,
-      title: activeTitle,
-      poster_path: getCleanPath(activePosterPath || details?.poster_url),
-      backdrop_path: getCleanPath(activeBackdropPath || details?.backdrop_url),
-      season: activeType === 'tv' ? currentSeason : 0,
-      episode: activeType === 'tv' ? currentEpisode : 0,
-      progress_seconds: Math.floor(progressRef.current),
-      duration_seconds: Math.floor(duration)
-    });
     onClose();
   };
 
@@ -629,10 +879,34 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
       if (parsed.name === 'play') {
         isHostPlayingRef.current = true;
+        isPlayerPlayingRef.current = true;
+        if (durationRef.current > 0 && progressRef.current < durationRef.current * 0.8) {
+          endedSavedKeyRef.current = null;
+        }
       } else if (parsed.name === 'pause' || parsed.name === 'ended') {
         isHostPlayingRef.current = false;
-      } else if (parsed.name === 'playerstatus' && typeof parsed.playing === 'boolean') {
-        isHostPlayingRef.current = parsed.playing;
+        isPlayerPlayingRef.current = false;
+      } else if (parsed.name === 'playerstatus') {
+        if (typeof parsed.playing === 'boolean') {
+          isHostPlayingRef.current = parsed.playing;
+          isPlayerPlayingRef.current = parsed.playing;
+        }
+        const snapshot = { currentTime: parsed.currentTime, playing: parsed.playing };
+        statusResolversRef.current.forEach((resolve) => resolve(snapshot));
+        statusResolversRef.current.clear();
+      }
+
+      if (parsed.name === 'ended' && selectedServerRef.current === 'server2') {
+        const data = buildProgressDataFromRefs();
+        const endedKey = getMediaKey(data);
+        if (endedSavedKeyRef.current !== endedKey) {
+          endedSavedKeyRef.current = endedKey;
+          lastSavedProgressRef.current = {
+            key: endedKey,
+            progress: data.duration_seconds > 0 ? data.duration_seconds : data.progress_seconds,
+          };
+          saveProgressRef.current({ ...data, completed: true, invalidate: true });
+        }
       }
 
       const activeRoom = roomRef.current;
@@ -653,10 +927,10 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         } else {
           // Non-host members never broadcast playback events
           if (!hasJoinedPlaybackRef.current) {
-            if (parsed.name === 'play') {
+            if (!isSyncingRef.current && parsed.name === 'play') {
               sendVidCoreCommand({ command: 'pause' });
             }
-          } else if (Date.now() > suppressMemberDivergeUntilRef.current) {
+          } else if (!isSyncingRef.current && Date.now() > suppressMemberDivergeUntilRef.current) {
             if (parsed.name === 'pause' || parsed.name === 'seeked') {
               setIsMemberDiverged(true);
             } else if (parsed.name === 'play' && !activeRoom.state.playing) {
@@ -666,7 +940,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         }
       }
 
-      // Non-host members ignore 'ended' events and follow host only
+      // Non-host members ignore 'ended' auto-next and follow host only
       const isNonHost = Boolean(roomRef.current && !isHostRef.current);
       if (parsed.name === 'ended' && !isNonHost && autoNext && activeType === 'tv') {
         const nextEp = seasonDetails?.episodes?.find((e: any) => e.episode_number === currentEpisode + 1);
@@ -683,7 +957,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [autoNext, activeType, currentSeason, currentEpisode, seasonDetails, details, sendHostPlayback, sendVidCoreCommand]);
+  }, [autoNext, activeType, currentSeason, currentEpisode, seasonDetails, details, sendHostPlayback, sendVidCoreCommand, buildProgressDataFromRefs]);
 
   // Initialize localProgress and ref correctly when startTime or episode changes
   useEffect(() => {
@@ -720,60 +994,10 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     return () => clearInterval(interval);
   }, [isNonHostMember, autoNext, activeType, details, seasonDetails, currentEpisode, currentSeason]);
 
-  const saveProgressRef = useRef(saveProgress);
-  saveProgressRef.current = saveProgress;
-
-  const progressContextRef = useRef({
-    activeTmdbId,
-    activeType,
-    currentSeason,
-    currentEpisode,
-    activeTitle,
-    activePosterPath,
-    activeBackdropPath,
-    details,
-  });
-  progressContextRef.current = {
-    activeTmdbId,
-    activeType,
-    currentSeason,
-    currentEpisode,
-    activeTitle,
-    activePosterPath,
-    activeBackdropPath,
-    details,
-  };
-
-  const lastSavedProgressRef = useRef<{ key: string; progress: number } | null>(null);
-
   useEffect(() => {
-    const buildProgressData = () => {
-      const ctx = progressContextRef.current;
-      const duration = durationRef.current || (ctx.activeType === 'movie'
-        ? (ctx.details?.runtime || 120) * 60
-        : (ctx.details?.episode_run_time?.[0] || 45) * 60);
-
-      const s = ctx.activeType === 'tv' ? ctx.currentSeason : 0;
-      const e = ctx.activeType === 'tv' ? ctx.currentEpisode : 0;
-
-      return {
-        tmdb_id: ctx.activeTmdbId,
-        media_type: ctx.activeType,
-        title: ctx.activeTitle,
-        poster_path: getCleanPath(ctx.activePosterPath || ctx.details?.poster_url),
-        backdrop_path: getCleanPath(ctx.activeBackdropPath || ctx.details?.backdrop_url),
-        season: s,
-        episode: e,
-        progress_seconds: Math.floor(progressRef.current),
-        duration_seconds: Math.floor(duration),
-      };
-    };
-
-    const getMediaKey = (data: ReturnType<typeof buildProgressData>) =>
-      `${data.tmdb_id}:${data.media_type}:${data.season}:${data.episode}`;
-
     const savePeriodic = () => {
-      const data = buildProgressData();
+      if (selectedServerRef.current === 'server1') return;
+      const data = buildProgressDataFromRefs();
       const key = getMediaKey(data);
       const last = lastSavedProgressRef.current;
       if (last && last.key === key && last.progress === data.progress_seconds) {
@@ -786,26 +1010,30 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     const saveInterval = setInterval(savePeriodic, 30000);
 
     const handleBeaconUnload = () => {
-      const data = buildProgressData();
+      if (selectedServerRef.current === 'server1') return;
+      const data = buildProgressDataFromRefs();
       const key = getMediaKey(data);
       const last = lastSavedProgressRef.current;
       if (last && last.key === key && last.progress === data.progress_seconds) {
         return;
       }
       lastSavedProgressRef.current = { key, progress: data.progress_seconds };
-      const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+      const completed =
+        isFinished(progressRef.current, data.duration_seconds) ||
+        endedSavedKeyRef.current === key;
+      const blob = new Blob([JSON.stringify({ ...data, completed })], { type: 'application/json' });
       try {
         if (navigator.sendBeacon) {
           navigator.sendBeacon('/api/user/progress', blob);
         } else {
-          saveProgressRef.current({ ...data, invalidate: false });
+          saveProgressRef.current({ ...data, completed, invalidate: false });
         }
       } catch {
-        saveProgressRef.current({ ...data, invalidate: false });
+        saveProgressRef.current({ ...data, completed, invalidate: false });
       }
     };
 
-    // Immediate save after mount so it appears in Continue Watching right away
+    // Immediate save after mount so it appears in Continue Watching right away (server2 only)
     const initialSaveTimeout = setTimeout(savePeriodic, 2000);
 
     const handleVisibilityChange = () => {
@@ -823,25 +1051,35 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       window.removeEventListener('beforeunload', handleBeaconUnload);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
 
-      // Run close save once on player unmount, invalidating continue-watching
-      const data = buildProgressData();
+      // Run close save once on player unmount (never for server1), invalidating continue-watching
+      if (selectedServerRef.current === 'server1') return;
+      const data = buildProgressDataFromRefs();
+      const key = getMediaKey(data);
+      const completed =
+        isFinished(progressRef.current, data.duration_seconds) ||
+        endedSavedKeyRef.current === key;
       lastSavedProgressRef.current = {
-        key: getMediaKey(data),
+        key,
         progress: data.progress_seconds,
       };
-      saveProgressRef.current({ ...data, invalidate: true });
+      saveProgressRef.current({ ...data, completed, invalidate: true });
     };
-  }, []);
+  }, [buildProgressDataFromRefs]);
 
   const effectiveStartTime = syncStartTime !== null ? syncStartTime : startTime;
   const startAtParam = effectiveStartTime > 0 ? `&startAt=${Math.floor(effectiveStartTime)}` : '';
+  const vidCoreAutoPlay = isNonHostMember
+    ? (syncAutoPlay ?? Boolean(room?.state.playing))
+      ? 'true'
+      : 'false'
+    : 'true';
   const playerUrl = selectedServer === 'server1'
     ? (activeType === 'movie'
         ? `https://embedmaster.link/movie/${activeTmdbId}`
         : `https://embedmaster.link/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}`)
     : (activeType === 'movie'
-        ? `${VIDCORE_ORIGIN}/movie/${activeTmdbId}?autoPlay=true&theme=E50914${startAtParam}`
-        : `${VIDCORE_ORIGIN}/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}?autoPlay=true&theme=E50914${startAtParam}`);
+        ? `${VIDCORE_ORIGIN}/movie/${activeTmdbId}?autoPlay=${vidCoreAutoPlay}&theme=E50914${startAtParam}`
+        : `${VIDCORE_ORIGIN}/tv/${activeTmdbId}/${currentSeason}/${currentEpisode}?autoPlay=${vidCoreAutoPlay}&theme=E50914${startAtParam}`);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -888,6 +1126,14 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         onTouchStart={resetHideTimer}
       >
         <>
+          {/* Top-edge hover strip to reveal controls when mouse enters/moves over cross-origin iframe */}
+          <div
+            onMouseEnter={resetHideTimer}
+            onMouseMove={resetHideTimer}
+            className="absolute top-0 left-0 right-0 h-3 z-30 bg-transparent"
+            aria-hidden="true"
+          />
+
           {/* Top Bar Overlay */}
           <div 
             onMouseEnter={() => setIsHoveringControls(true)}
@@ -960,16 +1206,31 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                 </button>
               </div>
 
-              {/* Re-sync button when member manually paused or sought */}
-              {isNonHostMember && hasJoinedPlayback && isMemberDiverged && (
+              {/* Re-sync button when member manually paused/sought or during sync feedback */}
+              {isNonHostMember && hasJoinedPlayback && (isMemberDiverged || syncStatus !== 'idle') && (
                 <button
                   type="button"
-                  onClick={handleResync}
+                  onClick={syncToHost}
+                  disabled={syncStatus === 'syncing'}
                   title="Re-sync playback time and play/pause state to host"
-                  className="flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border bg-accent-red border-accent-red hover:bg-red-700 text-white shadow-2xl whitespace-nowrap"
+                  className={`flex items-center gap-2 px-4 py-2 rounded-full font-black text-[10px] uppercase tracking-widest transition-all border text-white shadow-2xl whitespace-nowrap ${
+                    syncStatus === 'synced'
+                      ? 'bg-emerald-600 border-emerald-500'
+                      : 'bg-accent-red border-accent-red hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed'
+                  }`}
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Re-sync</span>
+                  {syncStatus === 'synced' ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                  )}
+                  <span>
+                    {syncStatus === 'syncing'
+                      ? 'Syncing...'
+                      : syncStatus === 'synced'
+                        ? 'In sync'
+                        : 'Re-sync'}
+                  </span>
                 </button>
               )}
 
@@ -1034,7 +1295,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             src={playerUrl}
             className="w-full h-full border-none"
             allowFullScreen
-            allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+            allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *"
             title="Video Player"
           />
 
@@ -1042,14 +1303,15 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           {isNonHostMember && !hasJoinedPlayback && (
             <button
               type="button"
-              onClick={handleTapToJoinPlayback}
-              className="absolute inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col items-center justify-center gap-4 text-white cursor-pointer group focus:outline-none"
+              onClick={syncToHost}
+              disabled={syncStatus === 'syncing'}
+              className="absolute inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col items-center justify-center gap-4 text-white cursor-pointer group focus:outline-none disabled:cursor-not-allowed"
             >
               <span className="w-20 h-20 rounded-full bg-accent-red group-hover:bg-red-700 group-hover:scale-105 transition-all flex items-center justify-center shadow-2xl shadow-accent-red/30">
                 <Play className="w-8 h-8 fill-white text-white ml-1" />
               </span>
               <span className="text-xl md:text-2xl font-black tracking-tight">
-                Tap to join playback
+                {syncStatus === 'syncing' ? 'Syncing...' : 'Tap to join playback'}
               </span>
               <span className="text-xs text-text-secondary tabular-nums">
                 {room?.state.playing ? 'Host is playing' : 'Host is paused'}
@@ -1060,15 +1322,28 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
           )}
 
           {/* Persistent Re-sync floating CTA when diverged and panels are closed */}
-          {isNonHostMember && hasJoinedPlayback && isMemberDiverged && !showWatchParty && !showEpisodeList && (
+          {isNonHostMember && hasJoinedPlayback && (isMemberDiverged || syncStatus !== 'idle') && !showWatchParty && !showEpisodeList && (
             <button
               type="button"
-              onClick={handleResync}
+              onClick={syncToHost}
+              disabled={syncStatus === 'syncing'}
               title="Re-sync playback time and play/pause state to host"
-              className="absolute bottom-6 right-6 z-40 px-4 py-2.5 bg-accent-red hover:bg-red-700 text-white rounded-full font-black text-xs uppercase tracking-wider shadow-2xl flex items-center gap-2 whitespace-nowrap transition-colors"
+              className={`absolute bottom-6 right-6 z-40 px-4 py-2.5 text-white rounded-full font-black text-xs uppercase tracking-wider shadow-2xl flex items-center gap-2 whitespace-nowrap transition-colors ${
+                syncStatus === 'synced'
+                  ? 'bg-emerald-600'
+                  : 'bg-accent-red hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed'
+              }`}
             >
-              <RefreshCw className="w-4 h-4" />
-              Re-sync
+              {syncStatus === 'synced' ? (
+                <Check className="w-4 h-4" />
+              ) : (
+                <RefreshCw className={`w-4 h-4 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+              )}
+              {syncStatus === 'syncing'
+                ? 'Syncing...'
+                : syncStatus === 'synced'
+                  ? 'In sync'
+                  : 'Re-sync'}
             </button>
           )}
         </>
@@ -1091,7 +1366,8 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               }}
               ownTime={localProgress}
               isMemberDiverged={isMemberDiverged}
-              onSyncToHost={handleResync}
+              syncStatus={syncStatus}
+              onSyncToHost={syncToHost}
               onClose={() => setShowWatchParty(false)}
               onLeaveRoom={onLeaveRoom}
             />

@@ -19,6 +19,7 @@ interface WatchPartyPanelProps {
   currentMedia: WatchPartyInitialMedia;
   ownTime: number;
   isMemberDiverged?: boolean;
+  syncStatus?: 'idle' | 'syncing' | 'synced';
   onSyncToHost: () => void;
   onClose: () => void;
   onLeaveRoom?: () => void;
@@ -46,6 +47,7 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
   currentMedia,
   ownTime,
   isMemberDiverged = false,
+  syncStatus = 'idle',
   onSyncToHost,
   onClose,
   onLeaveRoom,
@@ -288,10 +290,25 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
                   <button
                     type="button"
                     onClick={onSyncToHost}
-                    className="px-3.5 py-1.5 bg-accent-red hover:bg-red-700 text-white text-xs font-bold rounded-full transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    disabled={syncStatus === 'syncing'}
+                    className={`px-3.5 py-1.5 text-white text-xs font-bold rounded-full transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      syncStatus === 'synced'
+                        ? 'bg-emerald-600'
+                        : 'bg-accent-red hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed'
+                    }`}
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    {isMemberDiverged ? 'Re-sync' : 'Sync to host'}
+                    {syncStatus === 'synced' ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                    )}
+                    {syncStatus === 'syncing'
+                      ? 'Syncing...'
+                      : syncStatus === 'synced'
+                        ? 'In sync'
+                        : isMemberDiverged
+                          ? 'Re-sync'
+                          : 'Sync to host'}
                   </button>
                 </div>
               )}

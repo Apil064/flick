@@ -1,5 +1,6 @@
 import React from 'react';
 import { useContinueWatching } from '../hooks/useMovies';
+import { isFinished } from '../utils/watchProgress';
 import { Play } from 'lucide-react';
 import { useUser } from '@clerk/clerk-react';
 
@@ -28,9 +29,13 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onPlay }) =>
     return '';
   };
 
-  if (!isSignedIn || isLoading || !history || history.length === 0) return null;
+  const unfinishedHistory = (history || []).filter(
+    (item: any) => !isFinished(Number(item.progress_seconds) || 0, Number(item.duration_seconds) || 0)
+  );
 
-  const displayHistory = history.slice(0, 10);
+  if (!isSignedIn || isLoading || unfinishedHistory.length === 0) return null;
+
+  const displayHistory = unfinishedHistory.slice(0, 10);
 
   return (
     <div className="py-10 px-6 md:px-16">

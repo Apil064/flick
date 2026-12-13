@@ -62,6 +62,7 @@ interface WatchPartyContextValue {
   sendChatMessage: (text: string) => void;
   subscribeHostPlayback: (cb: (event: HostPlaybackSyncEvent) => void) => () => void;
   subscribeHostTime: (cb: (payload: HostTimePayload) => void) => () => void;
+  fetchLatestRoomState: () => Promise<RoomMediaState | null>;
   getEstimatedServerNow: () => number;
   getExpectedHostTime: (state?: RoomMediaState | null) => number;
   // Modal control for MovieDetail / global triggers
@@ -518,10 +519,63 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     socket.emit('host_time', {
       roomId: current.roomId,
-      hostTime: Math.max(0, Math.floor(hostTime)),
+      hostTime: Math.max(0, Number(hostTime) || 0),
       ...(typeof playing === 'boolean' ? { playing } : {}),
     });
   }, []);
+
+  const fetchLatestRoomState = useCallback((): Promise<RoomMediaState | null> => {
+    return new Promise((resolve) => {
+      const current = roomRef.current;
+      const socket = socketRef.current;
+      if (!current || !socket) {
+        resolve(current?.state ?? null);
+        return;
+      }
+
+      const roomId = current.roomId;
+      let settled = false;
+      const timeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(roomRef.current?.state ?? current.state);
+      }, 2500);
+
+      const emitGetState = () => {
+        const sentAt = Date.now();
+        socket.emit(
+          'get_room_state',
+          { roomId },
+          (res: { ok?: boolean; state?: RoomMediaState; serverNow?: number }) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeoutId);
+            if (res?.ok && res.state) {
+              updateClockOffset(res.serverNow, Date.now() - sentAt);
+              setRoom((prev) => {
+                if (!prev || prev.roomId !== roomId) return prev;
+                return {
+                  ...prev,
+                  state: res.state!,
+                  serverNow: res.serverNow,
+                };
+              });
+              resolve(res.state);
+            } else {
+              resolve(roomRef.current?.state ?? null);
+            }
+          }
+        );
+      };
+
+      if (socket.connected) {
+        emitGetState();
+      } else {
+        socket.connect();
+        socket.once('connect', emitGetState);
+      }
+    });
+  }, [updateClockOffset]);
 
   const sendChatMessage = useCallback((text: string) => {
     const current = roomRef.current;
@@ -572,6 +626,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         sendChatMessage,
         subscribeHostPlayback,
         subscribeHostTime,
+        fetchLatestRoomState,
         getEstimatedServerNow,
         getExpectedHostTime,
         isModalOpen,

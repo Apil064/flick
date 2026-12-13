@@ -2,12 +2,14 @@ import React, { useState } from 'react';
 import { Trash2, Play, Calendar, Clock, Star, ChevronLeft, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useWatchHistory, useRemoveFromHistory, useClearHistory } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { MovieDetail } from './MovieDetail';
 import { EmbedPlayer } from '../components/EmbedPlayer';
 import { Link } from 'react-router-dom';
 import { useUser } from '@clerk/clerk-react';
 
 export const WatchHistory: React.FC = () => {
+  useDocumentTitle('Watch History');
   const { isSignedIn, isLoaded } = useUser();
   const { data: history, isLoading } = useWatchHistory();
   const { mutate: removeFromHistory } = useRemoveFromHistory();

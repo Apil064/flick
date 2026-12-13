@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Search, X, Star, Play, Film } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useMovieSearch, useTrending } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { MovieDetail } from './MovieDetail';
 import debounce from 'lodash/debounce';
 
@@ -29,6 +30,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onClose }) => {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selectedItem, setSelectedItem] = useState<any>(null);
   const [detailType, setDetailType] = useState<'movie' | 'tv'>('movie');
+
+  const trimmedQuery = query.trim();
+  useDocumentTitle(trimmedQuery ? `Search: ${trimmedQuery}` : null);
 
   const { data: searchResults, isLoading } = useMovieSearch(debouncedQuery);
   const { data: trending } = useTrending('all');

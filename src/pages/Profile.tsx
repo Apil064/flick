@@ -3,11 +3,13 @@ import { useUser } from '@clerk/clerk-react';
 import { motion } from 'motion/react';
 import { User, Mail, Shield, Camera, Save, ArrowLeft, Loader2, Trash2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // 10 MB
 const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 
 export const Profile: React.FC = () => {
+  useDocumentTitle('Profile');
   const { user, isLoaded } = useUser();
   const [isEditing, setIsEditing] = useState(false);
   const [firstName, setFirstName] = useState('');

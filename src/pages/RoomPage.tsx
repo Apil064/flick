@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useUser } from '@clerk/clerk-react';
 import { Users, ArrowRight, ChevronLeft, AlertCircle } from 'lucide-react';
 import { useWatchParty } from '../context/WatchPartyContext';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { EmbedPlayer } from '../components/EmbedPlayer';
 
 export const RoomPage: React.FC = () => {
@@ -12,6 +13,7 @@ export const RoomPage: React.FC = () => {
   const { room, joinRoom, leaveRoom, getExpectedHostTime } = useWatchParty();
 
   const normalizedId = (roomId || '').trim().toUpperCase();
+  useDocumentTitle(normalizedId ? `Watch Party ${normalizedId}` : 'Watch Party');
   const [status, setStatus] = useState<'joining' | 'ready' | 'error'>('joining');
   const [errorText, setErrorText] = useState<string>('');
   const [initialStartTime, setInitialStartTime] = useState<number>(0);

@@ -2,11 +2,13 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
 import { useNowPlaying, useOnAir } from '../hooks/useMovies';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { MovieCard } from '../components/MovieCard';
 import { MovieDetail } from './MovieDetail';
 import { AnimatePresence } from 'motion/react';
 
 export const NewAndPopular: React.FC = () => {
+  useDocumentTitle('New & Popular');
   const [activeTab, setActiveTab] = useState<'movies' | 'tv'>('movies');
   const [selectedItem, setSelectedItem] = useState<any>(null);
   const { data: nowPlaying, isLoading: loadingMovies } = useNowPlaying();
