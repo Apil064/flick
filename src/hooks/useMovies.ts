@@ -110,11 +110,15 @@ export const useRelated = (type: 'movie' | 'tv', id: string) => useQuery({
   enabled: !!id && id.length > 0,
 });
 
-export const useRecommendations = (type: 'movie' | 'tv', id: string) => useQuery({
-  queryKey: ['recommendations', type, id],
-  queryFn: () => API.get(`${type === 'movie' ? 'movies' : 'tv'}/${id}/recommendations`).then(r => r.data),
-  enabled: !!id && id.length > 0,
-});
+export const useRecommendations = () => {
+  const { userId } = useAuth();
+  return useQuery<{ rows: Array<{ title: string; items: any[] }> }>({
+    queryKey: ['user-recommendations', userId],
+    queryFn: () => API.get('user/recommendations').then(r => r.data),
+    enabled: !!userId,
+    staleTime: 10 * 60 * 1000,
+  });
+};
 
 export interface BrowseParams {
   type?: 'movie' | 'tv';

@@ -69,20 +69,38 @@ if (process.env.REDIS_URL) {
   });
 }
 
+const memoryTtlCache = new Map<string, { value: string; expiresAt: number }>();
+
 const cache = {
   async get(key: string) {
-    if (!redis || !isRedisAvailable) return null;
-    try {
-      return await redis.get(key);
-    } catch {
-      isRedisAvailable = false;
-      return null;
+    if (redis && isRedisAvailable) {
+      try {
+        const val = await redis.get(key);
+        if (val !== null) return val;
+      } catch {
+        isRedisAvailable = false;
+      }
     }
+    const mem = memoryTtlCache.get(key);
+    if (mem) {
+      if (Date.now() < mem.expiresAt) return mem.value;
+      memoryTtlCache.delete(key);
+    }
+    return null;
   },
   async set(key: string, value: any, ttlSeconds: number) {
+    const serialized = JSON.stringify(value);
+    if (memoryTtlCache.size >= 1000) {
+      const oldestKey = memoryTtlCache.keys().next().value;
+      if (oldestKey) memoryTtlCache.delete(oldestKey);
+    }
+    memoryTtlCache.set(key, {
+      value: serialized,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+    });
     if (!redis || !isRedisAvailable) return;
     try {
-      await redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+      await redis.set(key, serialized, 'EX', ttlSeconds);
     } catch {
       isRedisAvailable = false;
     }
@@ -103,20 +121,27 @@ const getTmdb = () => {
   });
 };
 
-const mapResult = (m: any) => ({
-  id: m.id,
-  title: m.title || m.name,
-  description: m.overview,
-  poster_url: (m.poster_path || m.profile_path) ? `https://image.tmdb.org/t/p/w500${m.poster_path || m.profile_path}` : null,
-  backdrop_url: m.backdrop_path ? `https://image.tmdb.org/t/p/original${m.backdrop_path}` : null,
-  genre: m.genre_ids ?? (Array.isArray(m.genres) ? m.genres.map((g: any) => g.id) : undefined),
-  rating: m.vote_average,
-  vote_count: m.vote_count ?? 0,
-  release_year: (m.release_date || m.first_air_date || '').split('-')[0],
-  popularity_score: m.popularity,
-  created_at: new Date().toISOString(),
-  media_type: m.media_type || (m.title ? 'movie' : 'tv')
-});
+const mapResult = (m: any) => {
+  const genreIds = Array.isArray(m.genre_ids)
+    ? m.genre_ids
+    : (Array.isArray(m.genres) ? m.genres.map((g: any) => g.id) : undefined);
+
+  return {
+    id: m.id,
+    title: m.title || m.name,
+    description: m.overview,
+    poster_url: (m.poster_path || m.profile_path) ? `https://image.tmdb.org/t/p/w500${m.poster_path || m.profile_path}` : null,
+    backdrop_url: m.backdrop_path ? `https://image.tmdb.org/t/p/original${m.backdrop_path}` : null,
+    genre: genreIds,
+    genre_ids: genreIds,
+    rating: m.vote_average,
+    vote_count: m.vote_count ?? 0,
+    release_year: (m.release_date || m.first_air_date || '').split('-')[0],
+    popularity_score: m.popularity,
+    created_at: new Date().toISOString(),
+    media_type: m.media_type || (m.title ? 'movie' : 'tv')
+  };
+};
 
 const SEARCH_POOL_CACHE_KEY = 'search_candidate_pool_v1';
 const SEARCH_POOL_TTL_SECONDS = 6 * 3600; // 6 hours
@@ -483,9 +508,9 @@ export const tmdbService = {
     }
   },
 
-  async getSimilar(type: 'movie' | 'tv', id: string, page: number = 1) {
+  async getSimilar(type: 'movie' | 'tv', id: string, page: number = 1, ttlSeconds: number = 3600) {
     try {
-      const data = await fetchPagedTmdb(`similar_${type}_${id}`, 3600, `/${type}/${id}/similar`, {}, page);
+      const data = await fetchPagedTmdb(`similar_${type}_${id}`, ttlSeconds, `/${type}/${id}/similar`, {}, page);
       return data.results;
     } catch (error: any) {
       console.error(`❌ TMDB getSimilar (${type}, ${id}) error:`, error.response?.data || error.message);
@@ -493,9 +518,9 @@ export const tmdbService = {
     }
   },
 
-  async getRecommendations(type: 'movie' | 'tv', id: string, page: number = 1) {
+  async getRecommendations(type: 'movie' | 'tv', id: string, page: number = 1, ttlSeconds: number = 3600) {
     try {
-      const data = await fetchPagedTmdb(`recommendations_${type}_${id}`, 3600, `/${type}/${id}/recommendations`, {}, page);
+      const data = await fetchPagedTmdb(`recommendations_${type}_${id}`, ttlSeconds, `/${type}/${id}/recommendations`, {}, page);
       return data.results;
     } catch (error: any) {
       console.error(`❌ TMDB getRecommendations (${type}, ${id}) error:`, error.response?.data || error.message);
@@ -917,5 +942,241 @@ export const tmdbService = {
       default:
         throw new Error(`Unsupported browse category: ${category}`);
     }
+  },
+
+  async getCachedUserRecommendations(userId: string): Promise<{ rows: Array<{ title: string; items: any[] }> } | null> {
+    if (!userId) return null;
+    const cacheKey = `user_recommendations_v1_${userId}`;
+    const cached = await cache.get(cacheKey);
+    if (!cached) return null;
+    try {
+      const parsed = JSON.parse(cached);
+      if (parsed && Array.isArray(parsed.rows)) {
+        return parsed;
+      }
+    } catch {
+      // ignore malformed cache
+    }
+    return null;
+  },
+
+  async getUserRecommendations(
+    userId: string,
+    seeds: Array<{ tmdb_id: number; media_type: 'movie' | 'tv'; title: string; weight: number }>,
+    excludedKeys: Set<string>
+  ): Promise<{ rows: Array<{ title: string; items: any[] }> }> {
+    const cached = await this.getCachedUserRecommendations(userId);
+    if (cached) return cached;
+
+    if (!seeds || seeds.length === 0) {
+      return { rows: [] };
+    }
+
+    const SEED_TTL_SECONDS = 86400; // 24 hours
+    const USER_RECS_TTL_SECONDS = 1800; // 30 minutes
+    const seedDataList: Array<{
+      seed: { tmdb_id: number; media_type: 'movie' | 'tv'; title: string; weight: number };
+      recommendations: any[];
+      similar: any[];
+      genreIds: number[];
+      seedTitle: string;
+    }> = [];
+
+    // Process seeds in batches of 4 to respect TMDB rate limits
+    for (let i = 0; i < seeds.length; i += 4) {
+      const batch = seeds.slice(i, i + 4);
+      const batchResults = await Promise.allSettled(
+        batch.map(async (seed) => {
+          const type = seed.media_type;
+          const id = String(seed.tmdb_id);
+          const [recRes, simRes, detRes] = await Promise.allSettled([
+            this.getRecommendations(type, id, 1, SEED_TTL_SECONDS),
+            this.getSimilar(type, id, 1, SEED_TTL_SECONDS),
+            this.getDetails(type, id),
+          ]);
+
+          const recommendations =
+            recRes.status === 'fulfilled' && Array.isArray(recRes.value) ? recRes.value : [];
+          const similar =
+            simRes.status === 'fulfilled' && Array.isArray(simRes.value) ? simRes.value : [];
+          const details = detRes.status === 'fulfilled' ? detRes.value : null;
+
+          const rawGenres = details?.genre_ids ?? details?.genres ?? [];
+          const genreIds: number[] = Array.isArray(rawGenres)
+            ? Array.from(
+                new Set(
+                  rawGenres
+                    .map((g: any) => Number(typeof g === 'object' ? g?.id : g))
+                    .filter((n) => Number.isFinite(n) && n > 0)
+                )
+              )
+            : [];
+
+          return {
+            seed,
+            recommendations,
+            similar,
+            genreIds,
+            seedTitle: seed.title || details?.title || '',
+          };
+        })
+      );
+
+      for (const res of batchResults) {
+        if (res.status === 'fulfilled') {
+          seedDataList.push(res.value);
+        }
+      }
+    }
+
+    // Build genre profile: genre id -> sum of seed weights
+    const genreProfile = new Map<number, number>();
+    const seedWeightByKey = new Map<string, number>();
+    for (const entry of seedDataList) {
+      const seedKey = `${entry.seed.media_type}:${entry.seed.tmdb_id}`;
+      seedWeightByKey.set(seedKey, entry.seed.weight);
+      for (const gid of entry.genreIds) {
+        genreProfile.set(gid, (genreProfile.get(gid) || 0) + entry.seed.weight);
+      }
+    }
+
+    interface CandidateRecord {
+      key: string;
+      item: any;
+      seedMultipliers: Map<string, number>;
+      score: number;
+    }
+
+    const candidatesMap = new Map<string, CandidateRecord>();
+    const perSeedCandidates = new Map<string, Map<string, number>>();
+
+    const registerCandidates = (
+      seedKey: string,
+      fallbackType: 'movie' | 'tv',
+      items: any[],
+      multiplier: number
+    ) => {
+      let seedCandMap = perSeedCandidates.get(seedKey);
+      if (!seedCandMap) {
+        seedCandMap = new Map<string, number>();
+        perSeedCandidates.set(seedKey, seedCandMap);
+      }
+
+      for (const raw of items) {
+        if (!raw || raw.id == null) continue;
+        if (!raw.poster_url) continue;
+        if ((Number(raw.vote_count) || 0) < 50) continue;
+
+        const mediaType: 'movie' | 'tv' =
+          raw.media_type === 'tv' ? 'tv' : raw.media_type === 'movie' ? 'movie' : fallbackType;
+        const candKey = `${mediaType}:${raw.id}`;
+        if (excludedKeys.has(candKey)) continue;
+
+        const normalizedItem =
+          raw.media_type === mediaType && raw.genre_ids !== undefined
+            ? raw
+            : {
+                ...raw,
+                media_type: mediaType,
+                genre_ids: raw.genre_ids ?? raw.genre,
+              };
+
+        let cand = candidatesMap.get(candKey);
+        if (!cand) {
+          cand = {
+            key: candKey,
+            item: normalizedItem,
+            seedMultipliers: new Map<string, number>(),
+            score: 0,
+          };
+          candidatesMap.set(candKey, cand);
+        }
+
+        const prevSeedMult = cand.seedMultipliers.get(seedKey) || 0;
+        if (multiplier > prevSeedMult) {
+          cand.seedMultipliers.set(seedKey, multiplier);
+        }
+
+        const prevMapMult = seedCandMap.get(candKey) || 0;
+        if (multiplier > prevMapMult) {
+          seedCandMap.set(candKey, multiplier);
+        }
+      }
+    };
+
+    for (const entry of seedDataList) {
+      const seedKey = `${entry.seed.media_type}:${entry.seed.tmdb_id}`;
+      registerCandidates(seedKey, entry.seed.media_type, entry.recommendations, 1.5);
+      registerCandidates(seedKey, entry.seed.media_type, entry.similar, 1.0);
+    }
+
+    // Score each candidate
+    for (const cand of candidatesMap.values()) {
+      let seedScore = 0;
+      for (const [seedKey, mult] of cand.seedMultipliers.entries()) {
+        seedScore += (seedWeightByKey.get(seedKey) || 0) * mult;
+      }
+
+      const rawGenres: any[] = Array.isArray(cand.item.genre_ids)
+        ? cand.item.genre_ids
+        : Array.isArray(cand.item.genre)
+        ? cand.item.genre
+        : [];
+      const uniqueGenreIds = Array.from(
+        new Set(rawGenres.map((g) => Number(g)).filter((n) => Number.isFinite(n) && n > 0))
+      );
+
+      let genreOverlap = 0;
+      for (const gid of uniqueGenreIds) {
+        genreOverlap += genreProfile.get(gid) || 0;
+      }
+
+      const voteTerm = (Number(cand.item.rating) || 0) / 10;
+      cand.score = seedScore + 0.5 * genreOverlap + voteTerm;
+    }
+
+    const rows: Array<{ title: string; items: any[] }> = [];
+    const usedInSeedRows = new Set<string>();
+
+    // Row 1 & Row 2: "Because you watched <seed title>" for top 2 seeds
+    for (const entry of seedDataList.slice(0, 2)) {
+      if (!entry.seedTitle) continue;
+      const seedKey = `${entry.seed.media_type}:${entry.seed.tmdb_id}`;
+      const candMap = perSeedCandidates.get(seedKey);
+      if (!candMap || candMap.size === 0) continue;
+
+      const rowCands = Array.from(candMap.keys())
+        .map((candKey) => candidatesMap.get(candKey)!)
+        .filter(Boolean)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 20);
+
+      if (rowCands.length >= 5) {
+        rows.push({
+          title: `Because you watched ${entry.seedTitle}`,
+          items: rowCands.map((c) => c.item),
+        });
+        for (const c of rowCands) {
+          usedInSeedRows.add(c.key);
+        }
+      }
+    }
+
+    // Row 3: "Recommended for you" (top 20 overall by score, not already in the rows above)
+    const overallCands = Array.from(candidatesMap.values())
+      .filter((c) => !usedInSeedRows.has(c.key))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 20);
+
+    if (overallCands.length >= 5) {
+      rows.push({
+        title: 'Recommended for you',
+        items: overallCands.map((c) => c.item),
+      });
+    }
+
+    const result = { rows };
+    await cache.set(`user_recommendations_v1_${userId}`, result, USER_RECS_TTL_SECONDS);
+    return result;
   },
 };

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Play, Info, Plus, Star, ChevronRight } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useUser } from '@clerk/clerk-react';
-import { useTrending, usePopular, useTopRated, useByGenre, useRecent, useByGenreName } from '../hooks/useMovies';
+import { useTrending, usePopular, useTopRated, useByGenre, useRecent, useByGenreName, useRecommendations } from '../hooks/useMovies';
 import { Carousel } from '../components/Carousel';
 import { Top10Carousel } from '../components/Top10Carousel';
 import { MovieDetail } from './MovieDetail';
@@ -22,6 +22,8 @@ export const Home: React.FC = () => {
   const { data: topRatedMovies } = useTopRated('movie');
   const { data: actionMovies } = useByGenreName('action');
   const { data: comedyMovies } = useByGenreName('comedy');
+  const { data: recommendationsData } = useRecommendations();
+  const recommendationRows = recommendationsData?.rows || [];
 
   const handleItemClick = (item: any, type: 'movie' | 'tv') => {
     // If item has tmdb_id (from history), use it as the id
@@ -63,6 +65,16 @@ export const Home: React.FC = () => {
       {/* Carousels */}
       <div className="relative z-10 -mt-6 md:-mt-12 space-y-12">
         {isSignedIn && <ContinueWatching onPlay={handleDirectPlay} />}
+
+        {isSignedIn && recommendationRows.length > 0 && recommendationRows.map((row: any) => (
+          <Carousel
+            key={row.title}
+            title={row.title}
+            items={row.items}
+            type={row.items?.[0]?.media_type === 'tv' ? 'tv' : 'movie'}
+            onItemClick={(item) => handleItemClick(item, item.media_type === 'tv' ? 'tv' : 'movie')}
+          />
+        ))}
         
         <Top10Carousel
           title="Top 10 Movies"
