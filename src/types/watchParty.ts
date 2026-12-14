@@ -19,6 +19,7 @@ export interface HostPlaybackEvent {
   time: number;
   playing: boolean;
   updatedAt: number;
+  startAt?: number;
   serverNow: number;
 }
 

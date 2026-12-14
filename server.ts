@@ -398,13 +398,28 @@ async function startServer() {
         const time = Math.max(0, Number(payload?.time) || 0);
         const now = Date.now();
 
-        room.state.hostTime = time;
-        room.state.updatedAt = now;
-        if (action === "play") {
-          room.state.playing = true;
-        } else if (action === "pause") {
-          room.state.playing = false;
+        if (action === "play" || action === "seek") {
+          const startAt = now + 1800;
+          room.state.hostTime = time;
+          if (action === "play") {
+            room.state.playing = true;
+          }
+          room.state.updatedAt = startAt;
+
+          io.to(normalizedId).emit("host_playback", {
+            action,
+            time,
+            playing: room.state.playing,
+            updatedAt: room.state.updatedAt,
+            startAt,
+            serverNow: now,
+          });
+          return;
         }
+
+        room.state.hostTime = time;
+        room.state.playing = false;
+        room.state.updatedAt = now;
 
         socket.to(normalizedId).emit("host_playback", {
           action,
@@ -416,26 +431,43 @@ async function startServer() {
       }
     );
 
-    socket.on("host_time", (payload: { roomId?: string; hostTime?: number; playing?: boolean }) => {
-      const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
-      const room = rooms.get(normalizedId);
-      const clientId = String(socket.data.clientId || "");
-      if (!room || !clientId || room.hostId !== clientId) return;
+    socket.on(
+      "host_time",
+      (payload: { roomId?: string; hostTime?: number; playing?: boolean; capturedAtServer?: number }) => {
+        const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
+        const room = rooms.get(normalizedId);
+        const clientId = String(socket.data.clientId || "");
+        if (!room || !clientId || room.hostId !== clientId) return;
 
-      const hostTime = Math.max(0, Number(payload?.hostTime) || 0);
-      const now = Date.now();
-      room.state.hostTime = hostTime;
-      if (typeof payload?.playing === "boolean") {
-        room.state.playing = payload.playing;
+        const hostTime = Math.max(0, Number(payload?.hostTime) || 0);
+        const now = Date.now();
+        const captured = payload?.capturedAtServer;
+        const validCaptured =
+          typeof captured === "number" &&
+          Number.isFinite(captured) &&
+          captured >= now - 3000 &&
+          captured <= now;
+
+        room.state.hostTime = hostTime;
+        if (typeof payload?.playing === "boolean") {
+          room.state.playing = payload.playing;
+        }
+        room.state.updatedAt = validCaptured ? captured : now;
+
+        io.to(normalizedId).emit("host_time", {
+          hostTime: room.state.hostTime,
+          playing: room.state.playing,
+          updatedAt: room.state.updatedAt,
+          serverNow: now,
+        });
       }
-      room.state.updatedAt = now;
+    );
 
-      io.to(normalizedId).emit("host_time", {
-        hostTime: room.state.hostTime,
-        playing: room.state.playing,
-        updatedAt: room.state.updatedAt,
-        serverNow: now,
-      });
+    socket.on("time_ping", (arg1: unknown, arg2?: unknown) => {
+      const cb = typeof arg1 === "function" ? arg1 : typeof arg2 === "function" ? arg2 : null;
+      if (cb) {
+        cb({ serverNow: Date.now() });
+      }
     });
 
     socket.on("get_room_state", (payload: { roomId?: string }, callback) => {

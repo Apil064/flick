@@ -111,6 +111,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [getToken]);
 
   const clockOffsetRef = useRef<number | null>(null);
+  const clockCalibratingRef = useRef(false);
   const hostPlaybackListenersRef = useRef<Set<(event: HostPlaybackSyncEvent) => void>>(new Set());
   const hostTimeListenersRef = useRef<Set<(payload: HostTimePayload) => void>>(new Set());
 
@@ -127,6 +128,57 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     } else if (sampleOffset > clockOffsetRef.current) {
       clockOffsetRef.current = clockOffsetRef.current * 0.5 + sampleOffset * 0.5;
     }
+  }, []);
+
+  const calibrateClock = useCallback((socket: Socket) => {
+    if (!socket || !socket.connected || clockCalibratingRef.current) return;
+    clockCalibratingRef.current = true;
+    const samples: Array<{ offset: number; rtt: number }> = [];
+    let index = 0;
+
+    const finish = () => {
+      clockCalibratingRef.current = false;
+      if (samples.length > 0) {
+        let best = samples[0];
+        for (let i = 1; i < samples.length; i++) {
+          if (samples[i].rtt < best.rtt) {
+            best = samples[i];
+          }
+        }
+        clockOffsetRef.current = best.offset;
+      }
+    };
+
+    const sendNextPing = () => {
+      if (!socket.connected || index >= 5) {
+        finish();
+        return;
+      }
+
+      index += 1;
+      const sentAt = Date.now();
+      let settled = false;
+      const timeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        sendNextPing();
+      }, 1500);
+
+      socket.emit('time_ping', (res: { serverNow?: number }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        const recvAt = Date.now();
+        const rtt = Math.max(0, recvAt - sentAt);
+        if (typeof res?.serverNow === 'number' && Number.isFinite(res.serverNow)) {
+          const offset = res.serverNow + rtt / 2 - recvAt;
+          samples.push({ offset, rtt });
+        }
+        sendNextPing();
+      });
+    };
+
+    sendNextPing();
   }, []);
 
   const getEstimatedServerNow = useCallback(() => {
@@ -206,6 +258,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             if (res?.ok && res.room) {
               updateClockOffset(res.room.serverNow, Date.now() - sentAt);
               setRoom(res.room);
+              calibrateClock(socket);
             }
           }
         );
@@ -220,6 +273,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     });
 
     socket.on('disconnect', () => {
+      clockCalibratingRef.current = false;
       setIsConnected(false);
     });
 
@@ -270,6 +324,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
       const syncEvent: HostPlaybackSyncEvent = {
         ...payload,
+        ...(typeof payload.startAt === 'number' ? { startAt: payload.startAt } : {}),
         estimatedDelaySec,
       };
       hostPlaybackListenersRef.current.forEach((cb) => cb(syncEvent));
@@ -308,7 +363,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     socketRef.current = socket;
     return socket;
-  }, [updateClockOffset, getMemberName]);
+  }, [updateClockOffset, calibrateClock, getMemberName]);
 
   useEffect(() => {
     return () => {
@@ -351,6 +406,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 setRoom(res.room);
                 setMessages(res.room.messages || []);
                 setSocketId(socket.id || null);
+                calibrateClock(socket);
                 resolve({ ok: true, room: res.room });
               } else {
                 const errMsg = res?.error || 'Could not create Watch Party room.';
@@ -381,7 +437,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
       });
     },
-    [ensureSocket, getMemberName, updateClockOffset]
+    [ensureSocket, getMemberName, updateClockOffset, calibrateClock]
   );
 
   const joinRoom = useCallback(
@@ -417,6 +473,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 setRoom(res.room);
                 setMessages(res.room.messages || []);
                 setSocketId(socket.id || null);
+                calibrateClock(socket);
                 resolve({ ok: true, room: res.room });
               } else {
                 const errMsg = res?.error || 'Room not found or has ended.';
@@ -447,7 +504,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
       });
     },
-    [ensureSocket, getMemberName, updateClockOffset]
+    [ensureSocket, getMemberName, updateClockOffset, calibrateClock]
   );
 
   const leaveRoom = useCallback(() => {
@@ -490,7 +547,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
     const cleanTime = Math.max(0, Number(time) || 0);
-    const now = Date.now();
+    const serverNow = getEstimatedServerNow();
 
     setRoom((prev) => {
       if (!prev) return prev;
@@ -500,7 +557,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           ...prev.state,
           hostTime: cleanTime,
           playing: action === 'play' ? true : action === 'pause' ? false : prev.state.playing,
-          updatedAt: now,
+          updatedAt: action === 'pause' ? serverNow : serverNow + 1800,
         },
       };
     });
@@ -510,19 +567,21 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       action,
       time: cleanTime,
     });
-  }, []);
+  }, [getEstimatedServerNow]);
 
   const sendHostTime = useCallback((hostTime: number, playing?: boolean) => {
     const current = roomRef.current;
     const socket = socketRef.current;
     if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
+    const capturedAtServer = getEstimatedServerNow();
     socket.emit('host_time', {
       roomId: current.roomId,
       hostTime: Math.max(0, Number(hostTime) || 0),
+      capturedAtServer,
       ...(typeof playing === 'boolean' ? { playing } : {}),
     });
-  }, []);
+  }, [getEstimatedServerNow]);
 
   const fetchLatestRoomState = useCallback((): Promise<RoomMediaState | null> => {
     return new Promise((resolve) => {
