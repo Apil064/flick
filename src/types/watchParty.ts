@@ -12,22 +12,32 @@ export interface RoomMediaState {
   hostTime: number;
   playing: boolean;
   updatedAt: number;
+  revision: number;
+  duration?: number;
 }
 
 export interface HostPlaybackEvent {
+  eventId?: string;
+  roomId?: string;
+  revision: number;
   action: HostPlaybackAction;
   time: number;
   playing: boolean;
   updatedAt: number;
   startAt?: number;
+  scheduleWindowMs?: number;
   serverNow: number;
 }
 
 export interface HostTimePayload {
+  eventId?: string;
+  roomId?: string;
+  revision: number;
   hostTime: number;
   playing: boolean;
   updatedAt: number;
   serverNow: number;
+  duration?: number;
 }
 
 export interface RoomMember {

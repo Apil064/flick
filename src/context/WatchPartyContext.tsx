@@ -9,6 +9,16 @@ import type {
   HostPlaybackEvent,
   HostTimePayload,
 } from '../types/watchParty';
+import { ClockSynchronizer, type PingSample } from '../lib/watchParty/clockSync';
+import {
+  RevisionGuard,
+  createEventId,
+  predictHostPosition,
+} from '../lib/watchParty/syncProtocol';
+import {
+  SyncMetricsTracker,
+  type SyncDiagnosticsSnapshot,
+} from '../lib/watchParty/syncMetrics';
 
 export interface WatchPartyInitialMedia {
   tmdbId: string;
@@ -25,6 +35,15 @@ export interface WatchPartyInitialMedia {
 
 export interface HostPlaybackSyncEvent extends HostPlaybackEvent {
   estimatedDelaySec: number;
+}
+
+export interface HostTimeSendOptions {
+  sampleAgeMs?: number;
+  duration?: number;
+}
+
+export interface HostPlaybackSendOptions {
+  sampleAgeMs?: number;
 }
 
 const GUEST_CLIENT_ID_KEY = 'flick_watch_party_client_id';
@@ -57,14 +76,23 @@ interface WatchPartyContextValue {
   joinRoom: (roomId: string) => Promise<{ ok: boolean; room?: WatchPartyRoom; error?: string }>;
   leaveRoom: () => void;
   sendHostUpdate: (partialState: Partial<RoomMediaState>) => void;
-  sendHostPlayback: (action: HostPlaybackAction, time: number) => void;
-  sendHostTime: (hostTime: number, playing?: boolean) => void;
+  sendHostPlayback: (
+    action: HostPlaybackAction,
+    time: number,
+    options?: HostPlaybackSendOptions
+  ) => void;
+  sendHostTime: (hostTime: number, playing?: boolean, options?: HostTimeSendOptions) => void;
   sendChatMessage: (text: string) => void;
   subscribeHostPlayback: (cb: (event: HostPlaybackSyncEvent) => void) => () => void;
   subscribeHostTime: (cb: (payload: HostTimePayload) => void) => () => void;
   fetchLatestRoomState: () => Promise<RoomMediaState | null>;
   getEstimatedServerNow: () => number;
+  serverToLocalWallMs: (serverTs: number) => number;
   getExpectedHostTime: (state?: RoomMediaState | null) => number;
+  getNetworkRttMs: () => number;
+  reportPrepLatencyMs: (prepMs: number) => void;
+  syncMetrics: SyncMetricsTracker;
+  getSyncDiagnostics: () => SyncDiagnosticsSnapshot;
   // Modal control for MovieDetail / global triggers
   isModalOpen: boolean;
   modalInitialMedia: WatchPartyInitialMedia | null;
@@ -110,108 +138,126 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     getTokenRef.current = getToken;
   }, [getToken]);
 
-  const clockOffsetRef = useRef<number | null>(null);
-  const clockCalibratedRef = useRef(false);
+  const clockSyncRef = useRef<ClockSynchronizer>(new ClockSynchronizer());
+  const revisionGuardRef = useRef<RevisionGuard>(new RevisionGuard(256));
+  const syncMetricsRef = useRef<SyncMetricsTracker>(new SyncMetricsTracker());
   const clockCalibratingRef = useRef(false);
+  const activeGuardRoomIdRef = useRef<string | null>(null);
+  const disconnectAtPerfRef = useRef<number | null>(null);
+
   const hostPlaybackListenersRef = useRef<Set<(event: HostPlaybackSyncEvent) => void>>(new Set());
   const hostTimeListenersRef = useRef<Set<(payload: HostTimePayload) => void>>(new Set());
 
-  const updateClockOffset = useCallback((serverNow?: number, rttMs?: number) => {
-    if (typeof serverNow !== 'number' || !Number.isFinite(serverNow)) return;
-    const recvTime = Date.now();
-    const hasRtt = typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0;
-    const oneWayCompensation = hasRtt ? rttMs / 2 : 0;
-    const sampleOffset = serverNow + oneWayCompensation - recvTime;
-
-    if (clockOffsetRef.current === null) {
-      clockOffsetRef.current = sampleOffset;
-      return;
-    }
-
-    if (hasRtt) {
-      if (Math.abs(sampleOffset - clockOffsetRef.current) > 2000) {
-        clockOffsetRef.current = sampleOffset;
-      } else {
-        clockOffsetRef.current = clockOffsetRef.current * 0.4 + sampleOffset * 0.6;
-      }
-      return;
-    }
-
-    // Without an RTT measurement, never allow a delayed packet to jump a calibrated offset
-    if (!clockCalibratedRef.current && Math.abs(sampleOffset - clockOffsetRef.current) > 2000) {
-      clockOffsetRef.current = sampleOffset;
-    } else if (sampleOffset > clockOffsetRef.current && sampleOffset - clockOffsetRef.current < 500) {
-      clockOffsetRef.current = clockOffsetRef.current * 0.5 + sampleOffset * 0.5;
-    }
+  const syncClockMetrics = useCallback(() => {
+    const est = clockSyncRef.current.getEstimate();
+    syncMetricsRef.current.updateNetwork({
+      rttMs: est.rttMs,
+      jitterMs: est.jitterMs,
+      clockOffsetMs: Math.round(est.offsetMs),
+      clockUncertaintyMs: est.uncertaintyMs,
+      calibrated: est.calibrated,
+    });
   }, []);
 
-  const calibrateClock = useCallback((socket: Socket) => {
-    if (!socket || !socket.connected || clockCalibratingRef.current) return;
-    clockCalibratingRef.current = true;
-    const samples: Array<{ offset: number; rtt: number }> = [];
-    let index = 0;
+  const updateClockOffset = useCallback(
+    (serverNow?: number, rttMs?: number) => {
+      if (typeof serverNow !== 'number' || !Number.isFinite(serverNow)) return;
+      if (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0) {
+        clockSyncRef.current.recordRttSample(serverNow, rttMs);
+      } else {
+        clockSyncRef.current.observePassiveServerNow(serverNow);
+      }
+      syncClockMetrics();
+    },
+    [syncClockMetrics]
+  );
 
-    const finish = () => {
-      clockCalibratingRef.current = false;
-      if (samples.length > 0) {
-        let best = samples[0];
-        for (let i = 1; i < samples.length; i++) {
-          if (samples[i].rtt < best.rtt) {
-            best = samples[i];
+  const calibrateClock = useCallback(
+    (socket: Socket) => {
+      if (!socket || !socket.connected || clockCalibratingRef.current) return;
+      clockCalibratingRef.current = true;
+      const samples: PingSample[] = [];
+      let index = 0;
+
+      const finish = () => {
+        clockCalibratingRef.current = false;
+        if (samples.length > 0) {
+          const est = clockSyncRef.current.applyCalibrationBurst(samples);
+          syncClockMetrics();
+          const activeRoomId = roomRef.current?.roomId;
+          if (activeRoomId && socket.connected) {
+            socket.emit('sync_telemetry', {
+              roomId: activeRoomId,
+              rttMs: est.rttMs,
+            });
           }
         }
-        clockOffsetRef.current = best.offset;
-        clockCalibratedRef.current = true;
-      }
-    };
+      };
 
-    const sendNextPing = () => {
-      if (!socket.connected || index >= 5) {
-        finish();
-        return;
-      }
-
-      index += 1;
-      const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      let settled = false;
-      const timeoutId = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        sendNextPing();
-      }, 1500);
-
-      socket.emit('time_ping', (res: { serverNow?: number }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutId);
-        const recvAt = Date.now();
-        const recvPerf = typeof performance !== 'undefined' ? performance.now() : recvAt;
-        const rtt = Math.max(0, recvPerf - sentPerf);
-        if (typeof res?.serverNow === 'number' && Number.isFinite(res.serverNow)) {
-          const offset = res.serverNow + rtt / 2 - recvAt;
-          samples.push({ offset, rtt });
+      const sendNextPing = () => {
+        if (!socket.connected || index >= 6) {
+          finish();
+          return;
         }
-        sendNextPing();
-      });
-    };
 
-    sendNextPing();
-  }, []);
+        index += 1;
+        const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        let settled = false;
+        const timeoutId = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          sendNextPing();
+        }, 1200);
+
+        socket.emit('time_ping', { clientPerfMs: sentPerf }, (res: { serverNow?: number }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          const recvAt = Date.now();
+          const recvPerf = typeof performance !== 'undefined' ? performance.now() : recvAt;
+          const rttMs = Math.max(0, recvPerf - sentPerf);
+          if (typeof res?.serverNow === 'number' && Number.isFinite(res.serverNow)) {
+            const offsetMs = res.serverNow + rttMs / 2 - recvAt;
+            samples.push({ offsetMs, rttMs, recordedAtPerfMs: recvPerf });
+          }
+          sendNextPing();
+        });
+      };
+
+      sendNextPing();
+    },
+    [syncClockMetrics]
+  );
 
   const getEstimatedServerNow = useCallback(() => {
-    return Date.now() + (clockOffsetRef.current ?? 0);
+    return clockSyncRef.current.getEstimatedServerNow();
   }, []);
 
-  const getExpectedHostTime = useCallback(
-    (state?: RoomMediaState | null) => {
-      if (!state) return 0;
-      const baseTime = Math.max(0, Number(state.hostTime) || 0);
-      if (!state.playing) return baseTime;
-      const elapsedSec = Math.max(0, (getEstimatedServerNow() - state.updatedAt) / 1000);
-      return Math.max(0, baseTime + elapsedSec);
-    },
-    [getEstimatedServerNow]
-  );
+  const serverToLocalWallMs = useCallback((serverTs: number) => {
+    return clockSyncRef.current.serverToLocalWallMs(serverTs);
+  }, []);
+
+  const getExpectedHostTime = useCallback((state?: RoomMediaState | null) => {
+    return predictHostPosition(state, clockSyncRef.current.getEstimatedServerNow());
+  }, []);
+
+  const getNetworkRttMs = useCallback(() => {
+    return clockSyncRef.current.getEstimate().rttMs;
+  }, []);
+
+  const reportPrepLatencyMs = useCallback((prepMs: number) => {
+    const activeRoomId = roomRef.current?.roomId;
+    const socket = socketRef.current;
+    if (!activeRoomId || !socket || !socket.connected) return;
+    socket.emit('sync_telemetry', {
+      roomId: activeRoomId,
+      prepMs,
+    });
+  }, []);
+
+  const getSyncDiagnostics = useCallback(() => {
+    return syncMetricsRef.current.getSnapshot();
+  }, []);
 
   const subscribeHostPlayback = useCallback((cb: (event: HostPlaybackSyncEvent) => void) => {
     hostPlaybackListenersRef.current.add(cb);
@@ -238,6 +284,17 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     );
   }, [user]);
 
+  const syncRevisionGuardForRoom = useCallback((roomObj: WatchPartyRoom) => {
+    if (activeGuardRoomIdRef.current !== roomObj.roomId) {
+      activeGuardRoomIdRef.current = roomObj.roomId;
+      revisionGuardRef.current.reset(roomObj.state.revision || 1);
+      return true;
+    }
+    return revisionGuardRef.current.accept(roomObj.state.revision, undefined, {
+      allowEqualRevision: true,
+    });
+  }, []);
+
   const ensureSocket = useCallback((): Socket => {
     if (socketRef.current) {
       if (!socketRef.current.connected) {
@@ -262,8 +319,14 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setIsConnected(true);
       setSocketId(socket.id || null);
       setError(null);
+      if (disconnectAtPerfRef.current !== null) {
+        const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        syncMetricsRef.current.recordReconnectRecovery(nowPerf - disconnectAtPerfRef.current);
+        disconnectAtPerfRef.current = null;
+      }
+
       if (roomRef.current) {
-        const sentAt = Date.now();
+        const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
         socket.emit(
           'join_room',
           {
@@ -273,7 +336,11 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           },
           (res: { ok: boolean; room?: WatchPartyRoom }) => {
             if (res?.ok && res.room) {
-              updateClockOffset(res.room.serverNow, Date.now() - sentAt);
+              const recvPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              updateClockOffset(res.room.serverNow, Math.max(0, recvPerf - sentPerf));
+              revisionGuardRef.current.reset(res.room.state.revision || 1);
+              activeGuardRoomIdRef.current = res.room.roomId;
+              roomRef.current = res.room;
               setRoom(res.room);
               calibrateClock(socket);
             }
@@ -291,13 +358,25 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     socket.on('disconnect', () => {
       clockCalibratingRef.current = false;
-      clockCalibratedRef.current = false;
+      disconnectAtPerfRef.current =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
       setIsConnected(false);
     });
 
     socket.on('room_state', (updatedRoom: WatchPartyRoom) => {
       updateClockOffset(updatedRoom.serverNow);
-      setRoom(updatedRoom);
+      const stateAccepted = syncRevisionGuardForRoom(updatedRoom);
+      setRoom((prev) => {
+        const nextRoom =
+          !prev || stateAccepted
+            ? updatedRoom
+            : {
+                ...updatedRoom,
+                state: prev.state,
+              };
+        roomRef.current = nextRoom;
+        return nextRoom;
+      });
       if (Array.isArray(updatedRoom.messages)) {
         setMessages((prev) => {
           const map = new Map<string, ChatMessage>();
@@ -308,41 +387,65 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     });
 
-    socket.on('host_update', (newState: RoomMediaState & { serverNow?: number }) => {
+    socket.on('host_update', (newState: RoomMediaState & { serverNow?: number; eventId?: string }) => {
       updateClockOffset(newState.serverNow);
+      if (!revisionGuardRef.current.accept(newState.revision, newState.eventId, { allowEqualRevision: true })) {
+        syncMetricsRef.current.recordDroppedEvent(
+          revisionGuardRef.current.hasSeen(newState.eventId) ? 'duplicate' : 'stale'
+        );
+        return;
+      }
       setRoom((prev) => {
         if (!prev) return prev;
-        return {
+        const nextRoom = {
           ...prev,
           state: {
             ...prev.state,
             ...newState,
           },
         };
+        roomRef.current = nextRoom;
+        return nextRoom;
       });
     });
 
     socket.on('host_playback', (payload: HostPlaybackEvent) => {
       updateClockOffset(payload.serverNow);
-      const estimatedServerNow = Date.now() + (clockOffsetRef.current ?? (payload.serverNow - Date.now()));
-      const estimatedDelaySec = Math.max(0, Math.min(5, (estimatedServerNow - payload.updatedAt) / 1000));
+      if (!revisionGuardRef.current.accept(payload.revision, payload.eventId)) {
+        syncMetricsRef.current.recordDroppedEvent(
+          revisionGuardRef.current.hasSeen(payload.eventId) ? 'duplicate' : 'stale'
+        );
+        return;
+      }
+
+      const estimatedServerNow = clockSyncRef.current.getEstimatedServerNow();
+      const estimatedDelaySec = Math.max(
+        0,
+        Math.min(5, (estimatedServerNow - payload.updatedAt) / 1000)
+      );
+      syncMetricsRef.current.recordCommandPropagation(
+        Math.max(0, estimatedServerNow - payload.serverNow),
+        payload.scheduleWindowMs
+      );
 
       setRoom((prev) => {
         if (!prev) return prev;
-        return {
+        const nextRoom = {
           ...prev,
           state: {
             ...prev.state,
             hostTime: payload.time,
             playing: payload.playing,
             updatedAt: payload.updatedAt,
+            revision: payload.revision,
           },
         };
+        roomRef.current = nextRoom;
+        return nextRoom;
       });
 
       const syncEvent: HostPlaybackSyncEvent = {
         ...payload,
-        ...(typeof payload.startAt === 'number' ? { startAt: payload.startAt } : {}),
         estimatedDelaySec,
       };
       hostPlaybackListenersRef.current.forEach((cb) => cb(syncEvent));
@@ -350,17 +453,34 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     socket.on('host_time', (payload: HostTimePayload) => {
       updateClockOffset(payload.serverNow);
+      if (!revisionGuardRef.current.accept(payload.revision, payload.eventId)) {
+        syncMetricsRef.current.recordDroppedEvent(
+          revisionGuardRef.current.hasSeen(payload.eventId) ? 'duplicate' : 'stale'
+        );
+        return;
+      }
+
+      syncMetricsRef.current.recordHostSampleAge(
+        Math.max(0, payload.serverNow - payload.updatedAt)
+      );
+
       setRoom((prev) => {
         if (!prev) return prev;
-        return {
+        const nextRoom = {
           ...prev,
           state: {
             ...prev.state,
             hostTime: payload.hostTime,
             playing: typeof payload.playing === 'boolean' ? payload.playing : prev.state.playing,
             updatedAt: payload.updatedAt,
+            revision: payload.revision,
+            ...(typeof payload.duration === 'number' && payload.duration > 0
+              ? { duration: payload.duration }
+              : {}),
           },
         };
+        roomRef.current = nextRoom;
+        return nextRoom;
       });
       hostTimeListenersRef.current.forEach((cb) => cb(payload));
     });
@@ -381,8 +501,9 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     socketRef.current = socket;
     return socket;
-  }, [updateClockOffset, calibrateClock, getMemberName]);
+  }, [updateClockOffset, calibrateClock, getMemberName, syncRevisionGuardForRoom]);
 
+  // Periodic recalibration + recalibrate when returning to backgrounded tab
   useEffect(() => {
     if (!room?.roomId) return;
     const interval = setInterval(() => {
@@ -390,8 +511,22 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (socket && socket.connected) {
         calibrateClock(socket);
       }
-    }, 60000);
-    return () => clearInterval(interval);
+    }, 45000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const socket = socketRef.current;
+        if (socket && socket.connected) {
+          calibrateClock(socket);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [room?.roomId, calibrateClock]);
 
   useEffect(() => {
@@ -410,7 +545,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const socket = ensureSocket();
 
         const emitCreate = () => {
-          const sentAt = Date.now();
+          const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
           socket.emit(
             'create_room',
             {
@@ -431,7 +566,11 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             },
             (res: { ok: boolean; room?: WatchPartyRoom; error?: string }) => {
               if (res?.ok && res.room) {
-                updateClockOffset(res.room.serverNow, Date.now() - sentAt);
+                const recvPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                updateClockOffset(res.room.serverNow, Math.max(0, recvPerf - sentPerf));
+                activeGuardRoomIdRef.current = res.room.roomId;
+                revisionGuardRef.current.reset(res.room.state.revision || 1);
+                roomRef.current = res.room;
                 setRoom(res.room);
                 setMessages(res.room.messages || []);
                 setSocketId(socket.id || null);
@@ -488,7 +627,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             socket.emit('leave_room', { roomId: roomRef.current.roomId, clientId: clientIdRef.current });
           }
 
-          const sentAt = Date.now();
+          const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
           socket.emit(
             'join_room',
             {
@@ -498,7 +637,11 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             },
             (res: { ok: boolean; room?: WatchPartyRoom; error?: string }) => {
               if (res?.ok && res.room) {
-                updateClockOffset(res.room.serverNow, Date.now() - sentAt);
+                const recvPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                updateClockOffset(res.room.serverNow, Math.max(0, recvPerf - sentPerf));
+                activeGuardRoomIdRef.current = res.room.roomId;
+                revisionGuardRef.current.reset(res.room.state.revision || 1);
+                roomRef.current = res.room;
                 setRoom(res.room);
                 setMessages(res.room.messages || []);
                 setSocketId(socket.id || null);
@@ -541,6 +684,9 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (current && socketRef.current) {
       socketRef.current.emit('leave_room', { roomId: current.roomId, clientId: clientIdRef.current });
     }
+    activeGuardRoomIdRef.current = null;
+    revisionGuardRef.current.reset(0);
+    roomRef.current = null;
     setRoom(null);
     setMessages([]);
     setError(null);
@@ -551,17 +697,21 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const socket = socketRef.current;
     if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
+    const serverNow = clockSyncRef.current.getEstimatedServerNow();
     setRoom((prev) => {
       if (!prev) return prev;
-      return {
+      const nextRoom = {
         ...prev,
         state: {
           ...prev.state,
           ...partialState,
-          server: 'server2',
-          updatedAt: Date.now(),
+          server: 'server2' as const,
+          updatedAt: serverNow,
+          revision: (prev.state.revision || 1) + 1,
         },
       };
+      roomRef.current = nextRoom;
+      return nextRoom;
     });
 
     socket.emit('host_update', {
@@ -570,47 +720,86 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     });
   }, []);
 
-  const sendHostPlayback = useCallback((action: HostPlaybackAction, time: number) => {
-    const current = roomRef.current;
-    const socket = socketRef.current;
-    if (!current || !socket || current.hostId !== clientIdRef.current) return;
+  const sendHostPlayback = useCallback(
+    (action: HostPlaybackAction, time: number, options?: HostPlaybackSendOptions) => {
+      const current = roomRef.current;
+      const socket = socketRef.current;
+      if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
-    const cleanTime = Math.max(0, Number(time) || 0);
-    const serverNow = getEstimatedServerNow();
+      const cleanTime = Math.max(0, Number(time) || 0);
+      const serverNow = clockSyncRef.current.getEstimatedServerNow();
+      const eventId = createEventId('pb');
 
-    setRoom((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        state: {
-          ...prev.state,
-          hostTime: cleanTime,
-          playing: action === 'play' ? true : action === 'pause' ? false : prev.state.playing,
-          updatedAt: action === 'pause' ? serverNow : serverNow + 1800,
-        },
-      };
-    });
+      setRoom((prev) => {
+        if (!prev) return prev;
+        const nextRoom = {
+          ...prev,
+          state: {
+            ...prev.state,
+            hostTime: cleanTime,
+            playing: action === 'play' ? true : action === 'pause' ? false : prev.state.playing,
+            updatedAt: action === 'pause' ? serverNow : serverNow + 700,
+          },
+        };
+        roomRef.current = nextRoom;
+        return nextRoom;
+      });
 
-    socket.emit('host_playback', {
-      roomId: current.roomId,
-      action,
-      time: cleanTime,
-    });
-  }, [getEstimatedServerNow]);
+      socket.emit('host_playback', {
+        roomId: current.roomId,
+        action,
+        time: cleanTime,
+        eventId,
+        capturedAtServer: serverNow,
+        ...(typeof options?.sampleAgeMs === 'number' ? { sampleAgeMs: options.sampleAgeMs } : {}),
+      });
+    },
+    []
+  );
 
-  const sendHostTime = useCallback((hostTime: number, playing?: boolean) => {
-    const current = roomRef.current;
-    const socket = socketRef.current;
-    if (!current || !socket || current.hostId !== clientIdRef.current) return;
+  const sendHostTime = useCallback(
+    (hostTime: number, playing?: boolean, options?: HostTimeSendOptions) => {
+      const current = roomRef.current;
+      const socket = socketRef.current;
+      if (!current || !socket || current.hostId !== clientIdRef.current) return;
 
-    const capturedAtServer = getEstimatedServerNow();
-    socket.emit('host_time', {
-      roomId: current.roomId,
-      hostTime: Math.max(0, Number(hostTime) || 0),
-      capturedAtServer,
-      ...(typeof playing === 'boolean' ? { playing } : {}),
-    });
-  }, [getEstimatedServerNow]);
+      const cleanTime = Math.max(0, Number(hostTime) || 0);
+      const capturedAtServer = clockSyncRef.current.getEstimatedServerNow();
+      const eventId = createEventId('hb');
+
+      // Keep local host room state fresh since server excludes sender from host_time echoes
+      setRoom((prev) => {
+        if (!prev) return prev;
+        const nextRoom = {
+          ...prev,
+          state: {
+            ...prev.state,
+            hostTime: cleanTime,
+            playing: typeof playing === 'boolean' ? playing : prev.state.playing,
+            updatedAt: capturedAtServer,
+            ...(typeof options?.duration === 'number' && options.duration > 0
+              ? { duration: options.duration }
+              : {}),
+          },
+        };
+        roomRef.current = nextRoom;
+        return nextRoom;
+      });
+
+      socket.emit('host_time', {
+        roomId: current.roomId,
+        eventId,
+        hostTime: cleanTime,
+        capturedAtServer,
+        ...(typeof options?.sampleAgeMs === 'number' ? { sampleAgeMs: options.sampleAgeMs } : {}),
+        ...(typeof options?.duration === 'number' && options.duration > 0
+          ? { duration: options.duration }
+          : {}),
+        ...(typeof playing === 'boolean' ? { playing } : {}),
+      });
+    },
+    []
+  );
 
   const fetchLatestRoomState = useCallback((): Promise<RoomMediaState | null> => {
     return new Promise((resolve) => {
@@ -630,7 +819,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }, 2500);
 
       const emitGetState = () => {
-        const sentAt = Date.now();
+        const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
         socket.emit(
           'get_room_state',
           { roomId },
@@ -639,14 +828,20 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             settled = true;
             clearTimeout(timeoutId);
             if (res?.ok && res.state) {
-              updateClockOffset(res.serverNow, Date.now() - sentAt);
+              const recvPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              updateClockOffset(res.serverNow, Math.max(0, recvPerf - sentPerf));
+              revisionGuardRef.current.accept(res.state.revision, undefined, {
+                allowEqualRevision: true,
+              });
               setRoom((prev) => {
                 if (!prev || prev.roomId !== roomId) return prev;
-                return {
+                const nextRoom = {
                   ...prev,
                   state: res.state!,
                   serverNow: res.serverNow,
                 };
+                roomRef.current = nextRoom;
+                return nextRoom;
               });
               resolve(res.state);
             } else {
@@ -716,7 +911,12 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         subscribeHostTime,
         fetchLatestRoomState,
         getEstimatedServerNow,
+        serverToLocalWallMs,
         getExpectedHostTime,
+        getNetworkRttMs,
+        reportPrepLatencyMs,
+        syncMetrics: syncMetricsRef.current,
+        getSyncDiagnostics,
         isModalOpen,
         modalInitialMedia,
         onStartWatchingInRoom,

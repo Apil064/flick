@@ -10,6 +10,7 @@ import dotenv from "dotenv";
 import { fileURLToPath } from "url";
 import { clerkClient } from "@clerk/clerk-sdk-node";
 import type { WatchPartyRoom, RoomMediaState, ChatMessage, HostPlaybackAction } from "./src/types/watchParty";
+import { WatchPartyRoomEngine } from "./src/lib/watchParty/roomEngine";
 
 // Routes
 import movieRoutes from "./src/routes/movies";
@@ -109,7 +110,8 @@ async function startServer() {
     }
   });
 
-  const rooms = new Map<string, WatchPartyRoom>();
+  const roomEngine = new WatchPartyRoomEngine();
+  const rooms = roomEngine.rooms;
   // roomId -> clientId -> Set<socket.id>
   const roomClientSockets = new Map<string, Map<string, Set<string>>>();
   // `${roomId}:${clientId}` -> timeout
@@ -169,7 +171,7 @@ async function startServer() {
       emptyRoomTimers.delete(roomId);
       const room = rooms.get(roomId);
       if (room && room.members.length === 0) {
-        rooms.delete(roomId);
+        roomEngine.deleteRoom(roomId);
         roomClientSockets.delete(roomId);
       }
     }, GRACE_PERIOD_MS);
@@ -226,44 +228,7 @@ async function startServer() {
           const clientId = String(socket.data.clientId || socket.data.userId || "");
           const memberName = String(socket.data.memberName || "Host").trim().slice(0, 40) || "Host";
           const now = Date.now();
-          const initialState: RoomMediaState = {
-            tmdbId: String(payload?.state?.tmdbId || ""),
-            type: payload?.state?.type === "tv" ? "tv" : "movie",
-            season: Number(payload?.state?.season) || 1,
-            episode: Number(payload?.state?.episode) || 1,
-            server: "server2",
-            title: String(payload?.state?.title || "Untitled"),
-            posterPath: payload?.state?.posterPath,
-            backdropPath: payload?.state?.backdropPath,
-            hostTime: Math.max(0, Number(payload?.state?.hostTime) || 0),
-            playing: Boolean(payload?.state?.playing),
-            updatedAt: now,
-          };
-
-          const room: WatchPartyRoom = {
-            roomId,
-            hostId: clientId,
-            members: [
-              {
-                id: clientId,
-                name: memberName,
-                isHost: true,
-                joinedAt: now,
-              },
-            ],
-            state: initialState,
-            messages: [
-              {
-                id: `sys-${now}`,
-                senderId: "system",
-                senderName: "Watch Party",
-                text: `${memberName} created room ${roomId}.`,
-                timestamp: now,
-              },
-            ],
-          };
-
-          rooms.set(roomId, room);
+          const room = roomEngine.createRoom(roomId, clientId, memberName, payload?.state, now);
           trackClientSocket(roomId, clientId, socket.id);
           socket.join(roomId);
           const roomPayload = { ...room, serverNow: Date.now() };
@@ -351,122 +316,119 @@ async function startServer() {
       if (!normalizedId) return;
       const clientId = String(socket.data.clientId || payload?.clientId || "").trim();
       socket.leave(normalizedId);
+      roomEngine.removeSocketTelemetry(normalizedId, socket.id);
       if (!clientId) return;
       untrackClientSocket(normalizedId, clientId, socket.id);
       removeMemberFromRoom(clientId, normalizedId);
     });
 
-    socket.on("host_update", (payload: { roomId?: string; state?: Partial<RoomMediaState> }) => {
-      const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
-      const room = rooms.get(normalizedId);
-      const clientId = String(socket.data.clientId || "");
-      if (!room || !clientId || room.hostId !== clientId || !payload?.state) return;
-
-      const s = payload.state;
-      const now = Date.now();
-      room.state = {
-        ...room.state,
-        ...(s.tmdbId !== undefined ? { tmdbId: String(s.tmdbId) } : {}),
-        ...(s.type !== undefined ? { type: s.type === "tv" ? "tv" : "movie" } : {}),
-        ...(s.season !== undefined ? { season: Number(s.season) || 1 } : {}),
-        ...(s.episode !== undefined ? { episode: Number(s.episode) || 1 } : {}),
-        server: "server2",
-        ...(s.title !== undefined ? { title: String(s.title) } : {}),
-        ...(s.posterPath !== undefined ? { posterPath: s.posterPath } : {}),
-        ...(s.backdropPath !== undefined ? { backdropPath: s.backdropPath } : {}),
-        ...(s.hostTime !== undefined ? { hostTime: Math.max(0, Number(s.hostTime) || 0) } : {}),
-        ...(s.playing !== undefined ? { playing: Boolean(s.playing) } : {}),
-        updatedAt: now,
-      };
-
-      const roomPayload = { ...room, serverNow: now };
-      socket.to(normalizedId).emit("host_update", { ...room.state, serverNow: now });
-      io.to(normalizedId).emit("room_state", roomPayload);
-    });
-
     socket.on(
-      "host_playback",
-      (payload: { roomId?: string; action?: HostPlaybackAction; time?: number }) => {
+      "host_update",
+      (payload: { roomId?: string; state?: Partial<RoomMediaState> }, callback?: unknown) => {
         const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
-        const room = rooms.get(normalizedId);
         const clientId = String(socket.data.clientId || "");
-        if (!room || !clientId || room.hostId !== clientId) return;
-
-        const action = payload?.action;
-        if (action !== "play" && action !== "pause" && action !== "seek") return;
-
-        const time = Math.max(0, Number(payload?.time) || 0);
         const now = Date.now();
-
-        if (action === "play" || action === "seek") {
-          const startAt = now + 1800;
-          room.state.hostTime = time;
-          if (action === "play") {
-            room.state.playing = true;
-          }
-          room.state.updatedAt = startAt;
-
-          io.to(normalizedId).emit("host_playback", {
-            action,
-            time,
-            playing: room.state.playing,
-            updatedAt: room.state.updatedAt,
-            startAt,
-            serverNow: now,
-          });
+        const result = roomEngine.applyHostUpdate(normalizedId, clientId, payload?.state, now);
+        if (!result.ok) {
+          if (typeof callback === "function") callback({ ok: false });
           return;
         }
 
-        room.state.hostTime = time;
-        room.state.playing = false;
-        room.state.updatedAt = now;
+        const statePayload = { ...result.state, serverNow: now, eventId: result.eventId };
+        socket.to(normalizedId).emit("host_update", statePayload);
+        if (typeof callback === "function") {
+          callback({ ok: true, state: statePayload, serverNow: now });
+        }
+      }
+    );
 
-        socket.to(normalizedId).emit("host_playback", {
-          action,
-          time,
-          playing: room.state.playing,
-          updatedAt: room.state.updatedAt,
-          serverNow: now,
-        });
+    socket.on(
+      "host_playback",
+      (
+        payload: {
+          roomId?: string;
+          action?: HostPlaybackAction;
+          time?: number;
+          eventId?: string;
+          capturedAtServer?: number;
+          sampleAgeMs?: number;
+        },
+        callback?: unknown
+      ) => {
+        const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
+        const clientId = String(socket.data.clientId || "");
+        const result = roomEngine.applyHostPlayback(
+          normalizedId,
+          clientId,
+          payload || {},
+          socket.id,
+          Date.now()
+        );
+        if (result.ok === false) {
+          if (typeof callback === "function") {
+            callback({ ok: false, reason: result.reason });
+          }
+          return;
+        }
+
+        if (result.broadcastScope === "all") {
+          io.to(normalizedId).emit("host_playback", result.event);
+        } else {
+          socket.to(normalizedId).emit("host_playback", result.event);
+        }
+
+        if (typeof callback === "function") {
+          callback({ ok: true, event: result.event });
+        }
       }
     );
 
     socket.on(
       "host_time",
-      (payload: { roomId?: string; hostTime?: number; playing?: boolean; capturedAtServer?: number }) => {
+      (payload: {
+        roomId?: string;
+        eventId?: string;
+        hostTime?: number;
+        playing?: boolean;
+        duration?: number;
+        capturedAtServer?: number;
+        sampleAgeMs?: number;
+      }) => {
         const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
-        const room = rooms.get(normalizedId);
         const clientId = String(socket.data.clientId || "");
-        if (!room || !clientId || room.hostId !== clientId) return;
+        const result = roomEngine.applyHostTime(
+          normalizedId,
+          clientId,
+          payload || {},
+          socket.id,
+          Date.now()
+        );
+        if (!result.ok) return;
 
-        const hostTime = Math.max(0, Number(payload?.hostTime) || 0);
-        const now = Date.now();
-        const captured = payload?.capturedAtServer;
-        const validCaptured =
-          typeof captured === "number" &&
-          Number.isFinite(captured) &&
-          captured >= now - 3000 &&
-          captured <= now;
-
-        room.state.hostTime = hostTime;
-        if (typeof payload?.playing === "boolean") {
-          room.state.playing = payload.playing;
-        }
-        room.state.updatedAt = validCaptured ? captured : now;
-
-        io.to(normalizedId).emit("host_time", {
-          hostTime: room.state.hostTime,
-          playing: room.state.playing,
-          updatedAt: room.state.updatedAt,
-          serverNow: now,
-        });
+        socket.to(normalizedId).emit("host_time", result.payload);
       }
     );
 
+    socket.on("sync_telemetry", (payload: { roomId?: string; rttMs?: number; prepMs?: number }) => {
+      const normalizedId = String(payload?.roomId || "").trim().toUpperCase();
+      if (!normalizedId) return;
+      const clientId = String(socket.data.clientId || "");
+      const room = rooms.get(normalizedId);
+      if (!room || !clientId || !room.members.some((m) => m.id === clientId)) return;
+      roomEngine.recordSocketTelemetry(normalizedId, socket.id, {
+        rttMs: payload?.rttMs,
+        prepMs: payload?.prepMs,
+      });
+    });
+
     socket.on("time_ping", (arg1: unknown, arg2?: unknown) => {
+      const data = typeof arg1 === "object" && arg1 !== null ? (arg1 as { clientPerfMs?: number }) : null;
       const cb = typeof arg1 === "function" ? arg1 : typeof arg2 === "function" ? arg2 : null;
       if (cb) {
-        cb({ serverNow: Date.now() });
+        cb({
+          serverNow: Date.now(),
+          ...(typeof data?.clientPerfMs === "number" ? { clientPerfMs: data.clientPerfMs } : {}),
+        });
       }
     });
 
@@ -533,6 +495,7 @@ async function startServer() {
 
       for (const roomId of socket.rooms) {
         if (roomId === socket.id) continue;
+        roomEngine.removeSocketTelemetry(roomId, socket.id);
         const remainingSockets = untrackClientSocket(roomId, clientId, socket.id);
         if (remainingSockets === 0) {
           clearDisconnectTimer(roomId, clientId);
