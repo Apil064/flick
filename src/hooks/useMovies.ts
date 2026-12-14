@@ -84,12 +84,16 @@ export const useMovieDetails = (type: 'movie' | 'tv', id: string) => useQuery({
   queryFn: () => API.get(`${type === 'movie' ? 'movies' : 'tv'}/${id}`).then(r => r.data),
   // Only fetch when we have a real id (not empty string)
   enabled: !!id && id.length > 0,
+  staleTime: 10 * 60 * 1000,
+  gcTime: 30 * 60 * 1000,
 });
 
 export const useMovieImages = (type: 'movie' | 'tv', id: string) => useQuery({
   queryKey: ['images', type, id],
   queryFn: () => API.get(`${type === 'movie' ? 'movies' : 'tv'}/${id}/images`).then(r => r.data),
   enabled: !!id && id.length > 0,
+  staleTime: 10 * 60 * 1000,
+  gcTime: 30 * 60 * 1000,
 });
 
 export const useMovieCredits = (type: 'movie' | 'tv', id: string) => useQuery({
