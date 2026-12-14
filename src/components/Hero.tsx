@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Play, Info, Star, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Play, Info, Star } from 'lucide-react';
 import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useMovieImages, useMovieDetails } from '../hooks/useMovies';
@@ -77,17 +77,6 @@ export const Hero: React.FC<HeroProps> = ({ items, onItemClick }) => {
       setPage(([p]) => [p + newDirection, newDirection]);
     },
     [safeLength]
-  );
-
-  const goToIndex = useCallback(
-    (targetIdx: number) => {
-      if (safeLength <= 1 || targetIdx === index) return;
-      const forwardDist = (targetIdx - index + safeLength) % safeLength;
-      const backwardDist = (index - targetIdx + safeLength) % safeLength;
-      const dir = forwardDist <= backwardDist ? forwardDist : -backwardDist;
-      setPage(([p]) => [p + dir, dir >= 0 ? 1 : -1]);
-    },
-    [index, safeLength]
   );
 
   // Auto-advance timer (pauses cleanly when hovering or interacting)
@@ -374,58 +363,6 @@ export const Hero: React.FC<HeroProps> = ({ items, onItemClick }) => {
           </motion.div>
         </AnimatePresence>
       </div>
-
-      {/* Subtle Desktop Arrow Controls */}
-      {safeLength > 1 && (
-        <>
-          <button
-            type="button"
-            onClick={() => paginate(-1)}
-            aria-label="Previous featured title"
-            className="hidden md:flex items-center justify-center absolute left-4 top-1/2 -translate-y-1/2 z-30 w-10 h-10 rounded-full bg-black/40 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white opacity-0 group-hover/hero:opacity-100 transition-opacity duration-200 backdrop-blur-md focus-visible:opacity-100"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => paginate(1)}
-            aria-label="Next featured title"
-            className="hidden md:flex items-center justify-center absolute right-4 top-1/2 -translate-y-1/2 z-30 w-10 h-10 rounded-full bg-black/40 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white opacity-0 group-hover/hero:opacity-100 transition-opacity duration-200 backdrop-blur-md focus-visible:opacity-100"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
-
-          {/* Minimal Slide Indicators */}
-          <div
-            className="absolute bottom-6 md:bottom-10 right-6 md:right-16 z-30 flex items-center gap-1.5"
-            role="tablist"
-            aria-label="Featured titles"
-          >
-            {Array.from({ length: safeLength }).map((_, i) => {
-              const active = i === index;
-              return (
-                <button
-                  key={i}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  aria-label={`Show slide ${i + 1}`}
-                  onClick={() => goToIndex(i)}
-                  className="py-3 px-0.5 focus:outline-none group/dot"
-                >
-                  <span
-                    className={`block h-1 rounded-full transition-all duration-300 ${
-                      active
-                        ? 'w-6 bg-accent-red'
-                        : 'w-2 bg-white/30 group-hover/dot:bg-white/60'
-                    }`}
-                  />
-                </button>
-              );
-            })}
-          </div>
-        </>
-      )}
     </div>
   );
 };
