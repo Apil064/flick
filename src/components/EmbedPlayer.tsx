@@ -21,12 +21,14 @@ interface SyncLatencies {
   seekLatencyShort: number;
   seekLatencyLong: number;
   loadLatency: number;
+  playLatency: number;
 }
 
 const DEFAULT_SYNC_LATENCIES: SyncLatencies = {
   seekLatencyShort: 1.5,
   seekLatencyLong: 3,
   loadLatency: 6,
+  playLatency: 0.15,
 };
 
 function clampLatency(value: number): number {
@@ -57,6 +59,10 @@ function loadSyncLatencies(): SyncLatencies {
         typeof parsed?.loadLatency === 'number'
           ? clampLatency(parsed.loadLatency)
           : DEFAULT_SYNC_LATENCIES.loadLatency,
+      playLatency:
+        typeof parsed?.playLatency === 'number'
+          ? clampSeekLatency(parsed.playLatency)
+          : DEFAULT_SYNC_LATENCIES.playLatency,
     };
   } catch {
     return { ...DEFAULT_SYNC_LATENCIES };
@@ -188,12 +194,17 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
   const seekLatencyLongRef = useRef<number>(DEFAULT_SYNC_LATENCIES.seekLatencyLong);
   const loadLatencyRef = useRef<number>(DEFAULT_SYNC_LATENCIES.loadLatency);
   const latenciesInitializedRef = useRef<boolean>(false);
+  // Resync v2: runway (seconds ahead of the host we seek to while paused) and
+  // how long the play command takes to actually start playback.
+  const prerollRef = useRef<number>(3);
+  const playLatencyRef = useRef<number>(DEFAULT_SYNC_LATENCIES.playLatency);
   if (!latenciesInitializedRef.current) {
     latenciesInitializedRef.current = true;
     const loaded = loadSyncLatencies();
     seekLatencyShortRef.current = loaded.seekLatencyShort;
     seekLatencyLongRef.current = loaded.seekLatencyLong;
     loadLatencyRef.current = loaded.loadLatency;
+    playLatencyRef.current = loaded.playLatency;
   }
 
   const useRoomDefaults = Boolean(room && (!tmdbId || room.state.tmdbId === tmdbId));
@@ -293,6 +304,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     seekLatencyShortRef.current = loaded.seekLatencyShort;
     seekLatencyLongRef.current = loaded.seekLatencyLong;
     loadLatencyRef.current = loaded.loadLatency;
+    playLatencyRef.current = loaded.playLatency;
     return () => {
       isMountedRef.current = false;
       if (syncedBadgeTimerRef.current) {
@@ -651,7 +663,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
       progressRef.current = status.currentTime;
       setLocalProgress(status.currentTime);
       lastTimeupdateAtRef.current = Date.now();
-      if (typeof status.playing === 'boolean') {
+      if (typeof status.playing === 'boolean' && !hostSyncStartPendingRef.current) {
         isHostPlayingRef.current = status.playing;
         isPlayerPlayingRef.current = status.playing;
       }
@@ -659,7 +671,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
     }
 
     let fallback = Math.max(0, Number(progressRef.current) || 0);
-    if (isHostPlayingRef.current) {
+    if (isHostPlayingRef.current && !hostSyncStartPendingRef.current) {
       const sinceUpdateSec = Math.max(0, (Date.now() - lastTimeupdateAtRef.current) / 1000);
       fallback += Math.min(3, sinceUpdateSec);
     }
@@ -729,7 +741,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         let synced = false;
         let lastAbsDrift: number | null = null;
 
-        while (correctionsMade < 3) {
+        while (correctionsMade < 4) {
           if (!isMountedRef.current || !roomRef.current || scheduledPlayActiveRef.current) return;
           suppressMemberDivergeUntilRef.current = Date.now() + 60000;
 
@@ -759,7 +771,8 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               loadLatency: Number(loadLatencyRef.current.toFixed(2)),
             });
 
-            if (consecutiveNoReply >= 3) {
+            const reloadAfterNoReplies = reason === 'join' ? 4 : 3;
+            if (consecutiveNoReply >= reloadAfterNoReplies) {
               if (allowReload) {
                 const latest = getLatestState();
                 const targetNow = getExpectedHostTime(latest);
@@ -842,150 +855,143 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             break;
           }
 
-          // (d) Choose lead and send seek FIRST, then play
-          const isShortJump = Math.abs(drift) < 20;
-          const lead = isShortJump
-            ? seekLatencyShortRef.current
-            : seekLatencyLongRef.current;
-          const seekTarget = Math.max(0, target + lead);
-
-          sendVidCoreCommand({ command: 'seek', time: seekTarget });
-          sendVidCoreCommand({ command: 'play' });
-          isPlayerPlayingRef.current = true;
-
+          // (d) Seek WHILE PAUSED to a point slightly in the host's future, wait until the
+          // player reports it has landed paused there, then press play at the exact moment
+          // the host reaches that landed position. Nothing depends on a guessed seek lead.
           correctionsMade += 1;
+          const runway = Math.min(12, prerollRef.current);
+          const seekTarget = getExpectedHostTime(getLatestState()) + runway;
 
-          // (e) Landing check: poll getStatus every 500 ms up to 15 s
-          const pollDeadline = Date.now() + 15000;
-          let baselineAfterSeek: number | null = null;
-          let landedTime: number | null = null;
-          let landedPlaying: boolean | undefined = undefined;
-          let gotPollReply = false;
-          let pollAttempts = 0;
+          sendVidCoreCommand({ command: 'pause' });
+          sendVidCoreCommand({ command: 'seek', time: seekTarget });
+          isPlayerPlayingRef.current = false;
+          const prepStartedAt = Date.now();
 
-          while (Date.now() < pollDeadline) {
-            await new Promise((r) => setTimeout(r, 500));
+          // (e) Wait (up to 15 s) for the player to report it is paused at the new position
+          let landedPaused = false;
+          let actualLandedTime = seekTarget;
+          let lastPollPos: number | null = null;
+          while (Date.now() - prepStartedAt < 15000) {
+            await new Promise((r) => setTimeout(r, 150));
             if (!isMountedRef.current || !roomRef.current || scheduledPlayActiveRef.current) return;
             suppressMemberDivergeUntilRef.current = Date.now() + 60000;
-            pollAttempts += 1;
 
-            const pollStatus = await requestPlayerStatus(500);
+            const st = await requestPlayerStatus(400);
             if (!isMountedRef.current || !roomRef.current || scheduledPlayActiveRef.current) return;
-
             if (
-              !pollStatus ||
-              typeof pollStatus.currentTime !== 'number' ||
-              Number.isNaN(pollStatus.currentTime)
+              st &&
+              typeof st.currentTime === 'number' &&
+              !Number.isNaN(st.currentTime)
             ) {
-              continue;
-            }
+              const dist = Math.abs(st.currentTime - seekTarget);
+              const isPausedHere = st.playing !== true;
+              const settledOnKeyframe =
+                Date.now() - prepStartedAt >= 1500 &&
+                st.playing === false &&
+                dist <= 0.8 &&
+                lastPollPos !== null &&
+                Math.abs(st.currentTime - lastPollPos) < 0.05;
 
-            gotPollReply = true;
-            const reportedT = pollStatus.currentTime;
-            const reportedP = pollStatus.playing;
-            progressRef.current = reportedT;
-            setLocalProgress(reportedT);
-            lastTimeupdateAtRef.current = Date.now();
-            if (typeof reportedP === 'boolean') {
-              isPlayerPlayingRef.current = reportedP;
-            }
-
-            const latestDuringPoll = getLatestState();
-            const currentHostTarget = getExpectedHostTime(latestDuringPoll);
-
-            if (!latestDuringPoll.playing) {
-              if (Math.abs(reportedT - currentHostTarget) <= 1 && reportedP !== true) {
-                landedTime = reportedT;
-                landedPlaying = reportedP;
+              if ((isPausedHere && dist <= 0.35) || settledOnKeyframe) {
+                progressRef.current = st.currentTime;
+                setLocalProgress(st.currentTime);
+                actualLandedTime = st.currentTime;
+                landedPaused = true;
                 break;
               }
-            } else {
-              const seekAccepted =
-                Math.abs(seekTarget - own) < 1 ||
-                Math.abs(reportedT - own) >= 0.5 ||
-                Math.abs(reportedT - seekTarget) <= 15 ||
-                pollAttempts >= 3;
-
-              if (seekAccepted) {
-                if (baselineAfterSeek === null) {
-                  baselineAfterSeek = reportedT;
-                } else if (reportedP === true && reportedT - baselineAfterSeek >= 0.5) {
-                  landedTime = reportedT;
-                  landedPlaying = reportedP;
-                  break;
-                }
-              }
+              lastPollPos = st.currentTime;
             }
-
-            landedTime = reportedT;
-            landedPlaying = reportedP;
           }
 
-          if (!gotPollReply || landedTime === null) {
-            consecutiveNoReply += 1;
-            console.debug('[sync]', {
-              reason,
-              own: Number(own.toFixed(2)),
-              target: Number(target.toFixed(2)),
-              lead: Number(lead.toFixed(2)),
-              landingError: null,
-              consecutiveNoReply,
-              seekLatencyShort: Number(seekLatencyShortRef.current.toFixed(2)),
-              seekLatencyLong: Number(seekLatencyLongRef.current.toFixed(2)),
-              loadLatency: Number(loadLatencyRef.current.toFixed(2)),
-            });
+          const prepSec = (Date.now() - prepStartedAt) / 1000;
 
-            if (consecutiveNoReply >= 3 && allowReload) {
-              const latest = getLatestState();
-              const targetNow = getExpectedHostTime(latest);
-              const startAtTarget = Math.floor(
-                targetNow + (latest.playing ? loadLatencyRef.current : 0)
-              );
-              triggeredReload = true;
-              setIsMemberDiverged(false);
-              setOutOfSyncSeconds(null);
-              nextLoadModeRef.current = 'reload';
-              setSyncAutoPlay(Boolean(latest.playing));
-              setSyncStartTime(startAtTarget);
-              setSyncNonce((n) => n + 1);
-              return;
-            }
+          if (!landedPaused) {
+            consecutiveNoReply += 1;
+            // Seeking is slower than the runway: give it more room next time.
+            prerollRef.current = Math.min(12, prerollRef.current + 2);
+            console.debug('[sync2]', { reason, step: 'no-land', seekTarget, prepSec, runway });
+            continue;
+          }
+          consecutiveNoReply = 0;
+
+          // Next attempt's runway: how long prep really took, plus a safety margin.
+          prerollRef.current = Math.min(12, Math.max(2, prepSec * 1.3 + 1));
+
+          // (f) Wait until the host reaches actualLandedTime (minus the play command delay), then play
+          const stateAtWait = getLatestState();
+          if (!stateAtWait.playing) {
+            // Host paused while we were preparing: the next loop pass takes the paused branch.
+            continue;
+          }
+          const waitSec = actualLandedTime - getExpectedHostTime(stateAtWait) - playLatencyRef.current;
+          if (waitSec < -0.5) {
+            // Prep took longer than the runway; the host has already passed this point.
+            prerollRef.current = Math.min(12, prerollRef.current + 1.5);
+            console.debug('[sync2]', { reason, step: 'too-late', waitSec, prepSec, runway });
+            continue;
+          }
+          if (waitSec > 0) {
+            await new Promise((r) => setTimeout(r, waitSec * 1000));
+            if (!isMountedRef.current || !roomRef.current || scheduledPlayActiveRef.current) return;
+          }
+
+          const stateAtPlay = getLatestState();
+          if (!stateAtPlay.playing) continue;
+          if (Math.abs(getExpectedHostTime(stateAtPlay) - actualLandedTime) > 1) {
+            // Host seeked while we waited: start over against the new position.
             continue;
           }
 
-          consecutiveNoReply = 0;
+          sendVidCoreCommand({ command: 'play' });
+          isPlayerPlayingRef.current = true;
 
-          const latestAfterLand = getLatestState();
-          const targetAfterLand = getExpectedHostTime(latestAfterLand);
-          const landingError = targetAfterLand - landedTime;
+          // (g) Verify 1 s later, and learn how long play really takes to start
+          await new Promise((r) => setTimeout(r, 1000));
+          if (!isMountedRef.current || !roomRef.current || scheduledPlayActiveRef.current) return;
+          const after = await requestPlayerStatus(600);
+          if (!isMountedRef.current || !roomRef.current || scheduledPlayActiveRef.current) return;
+
+          if (!after || typeof after.currentTime !== 'number' || Number.isNaN(after.currentTime)) {
+            consecutiveNoReply += 1;
+            continue;
+          }
+
+          progressRef.current = after.currentTime;
+          setLocalProgress(after.currentTime);
+          lastTimeupdateAtRef.current = Date.now();
+          if (typeof after.playing === 'boolean') isPlayerPlayingRef.current = after.playing;
+
+          const stateAfter = getLatestState();
+          const expectedAfter = getExpectedHostTime(stateAfter);
+          const landingError = expectedAfter - after.currentTime; // positive = we are behind
           lastAbsDrift = Math.abs(landingError);
 
-          if (hostPlaying && latestAfterLand.playing) {
-            const activeLatencyRef = isShortJump ? seekLatencyShortRef : seekLatencyLongRef;
-            activeLatencyRef.current = clampSeekLatency(
-              activeLatencyRef.current + landingError * 0.5
+          if (stateAfter.playing) {
+            // Behind means play took effect later than assumed: send it earlier next time.
+            playLatencyRef.current = clampSeekLatency(
+              playLatencyRef.current + landingError * 0.5
             );
             saveSyncLatencies({
               seekLatencyShort: seekLatencyShortRef.current,
               seekLatencyLong: seekLatencyLongRef.current,
               loadLatency: loadLatencyRef.current,
+              playLatency: playLatencyRef.current,
             });
           }
 
-          console.debug('[sync]', {
+          console.debug('[sync2]', {
             reason,
-            own: Number(own.toFixed(2)),
-            target: Number(target.toFixed(2)),
-            lead: Number(lead.toFixed(2)),
+            runway: Number(runway.toFixed(2)),
+            prepSec: Number(prepSec.toFixed(2)),
+            waitSec: Number(waitSec.toFixed(2)),
             landingError: Number(landingError.toFixed(2)),
-            seekLatencyShort: Number(seekLatencyShortRef.current.toFixed(2)),
-            seekLatencyLong: Number(seekLatencyLongRef.current.toFixed(2)),
-            loadLatency: Number(loadLatencyRef.current.toFixed(2)),
+            playLatency: Number(playLatencyRef.current.toFixed(2)),
+            nextPreroll: Number(prerollRef.current.toFixed(2)),
           });
 
           if (
-            Math.abs(landingError) <= 0.6 &&
-            landedPlaying === Boolean(latestAfterLand.playing)
+            Math.abs(landingError) <= 0.4 &&
+            after.playing === Boolean(stateAfter.playing)
           ) {
             synced = true;
             break;
@@ -1184,9 +1190,11 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         isHostPlayingRef.current = false;
       }
 
-      const msUntilStart = Math.max(0, startAt - getEstimatedServerNow());
+      const playLeadMs = Math.round(playLatencyRef.current * 1000);
+      const targetPlayServerAt = startAt - playLeadMs;
+      const msUntilPlay = Math.max(0, targetPlayServerAt - getEstimatedServerNow());
 
-      if (msUntilStart > 450) {
+      if (msUntilPlay > 850) {
         const precheckTimer = setTimeout(() => {
           if (runId !== scheduledPlayRunIdRef.current || !isMountedRef.current || !roomRef.current) {
             return;
@@ -1203,12 +1211,12 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             ) {
               progressRef.current = status.currentTime;
               setLocalProgress(status.currentTime);
-              if (Math.abs(status.currentTime - event.time) > 0.3) {
+              if (Math.abs(status.currentTime - event.time) > 1.0) {
                 sendVidCoreCommand({ command: 'seek', time: event.time });
               }
             }
           })();
-        }, msUntilStart - 400);
+        }, msUntilPlay - 700);
         scheduledPlayTimersRef.current.push(precheckTimer);
       }
 
@@ -1220,7 +1228,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
         scheduledPlayTimersRef.current = [];
         isSyncingRef.current = false;
         setIsStartingTogether(false);
-        autoDriftCooldownUntilRef.current = Date.now() + 4000;
+        autoDriftCooldownUntilRef.current = Date.now() + 1500;
         suppressMemberDivergeUntilRef.current = Math.max(
           suppressMemberDivergeUntilRef.current,
           Date.now() + 2000
@@ -1249,10 +1257,11 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
             serverTimeAtPlay,
             targetTime: event.time,
             positionAtPlay: Number(pos.toFixed(3)),
+            playLeadMs,
             lateCatchup: false,
           });
         });
-      }, msUntilStart);
+      }, msUntilPlay);
       scheduledPlayTimersRef.current.push(playTimer);
     });
   }, [
@@ -1537,6 +1546,7 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
               seekLatencyShort: seekLatencyShortRef.current,
               seekLatencyLong: seekLatencyLongRef.current,
               loadLatency: loadLatencyRef.current,
+              playLatency: playLatencyRef.current,
             });
             console.debug('[sync]', {
               reason: `${measureMode}_loaded`,
@@ -1597,6 +1607,9 @@ export const EmbedPlayer: React.FC<EmbedPlayerProps> = ({
                   Date.now() + 2500
                 );
                 hostSyncStartPendingRef.current = true;
+                setTimeout(() => {
+                  hostSyncStartPendingRef.current = false;
+                }, 3500);
                 sendVidCoreCommand({ command: 'pause' });
                 isHostPlayingRef.current = false;
                 isPlayerPlayingRef.current = false;

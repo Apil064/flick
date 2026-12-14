@@ -271,7 +271,7 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
                     You are the host
                   </span>
                   <span>
-                    {room.state.playing ? 'Playing · Syncing every 5s' : 'Paused'}
+                    {room.state.playing ? 'Playing · Syncing every 2s' : 'Paused'}
                   </span>
                 </div>
               ) : (

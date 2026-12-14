@@ -111,6 +111,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [getToken]);
 
   const clockOffsetRef = useRef<number | null>(null);
+  const clockCalibratedRef = useRef(false);
   const clockCalibratingRef = useRef(false);
   const hostPlaybackListenersRef = useRef<Set<(event: HostPlaybackSyncEvent) => void>>(new Set());
   const hostTimeListenersRef = useRef<Set<(payload: HostTimePayload) => void>>(new Set());
@@ -118,14 +119,28 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const updateClockOffset = useCallback((serverNow?: number, rttMs?: number) => {
     if (typeof serverNow !== 'number' || !Number.isFinite(serverNow)) return;
     const recvTime = Date.now();
-    const oneWayCompensation = typeof rttMs === 'number' && rttMs >= 0 ? rttMs / 2 : 0;
+    const hasRtt = typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0;
+    const oneWayCompensation = hasRtt ? rttMs / 2 : 0;
     const sampleOffset = serverNow + oneWayCompensation - recvTime;
 
-    if (clockOffsetRef.current === null || Math.abs(sampleOffset - clockOffsetRef.current) > 2000) {
+    if (clockOffsetRef.current === null) {
       clockOffsetRef.current = sampleOffset;
-    } else if (typeof rttMs === 'number') {
-      clockOffsetRef.current = clockOffsetRef.current * 0.4 + sampleOffset * 0.6;
-    } else if (sampleOffset > clockOffsetRef.current) {
+      return;
+    }
+
+    if (hasRtt) {
+      if (Math.abs(sampleOffset - clockOffsetRef.current) > 2000) {
+        clockOffsetRef.current = sampleOffset;
+      } else {
+        clockOffsetRef.current = clockOffsetRef.current * 0.4 + sampleOffset * 0.6;
+      }
+      return;
+    }
+
+    // Without an RTT measurement, never allow a delayed packet to jump a calibrated offset
+    if (!clockCalibratedRef.current && Math.abs(sampleOffset - clockOffsetRef.current) > 2000) {
+      clockOffsetRef.current = sampleOffset;
+    } else if (sampleOffset > clockOffsetRef.current && sampleOffset - clockOffsetRef.current < 500) {
       clockOffsetRef.current = clockOffsetRef.current * 0.5 + sampleOffset * 0.5;
     }
   }, []);
@@ -146,6 +161,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           }
         }
         clockOffsetRef.current = best.offset;
+        clockCalibratedRef.current = true;
       }
     };
 
@@ -156,7 +172,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
 
       index += 1;
-      const sentAt = Date.now();
+      const sentPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
       let settled = false;
       const timeoutId = setTimeout(() => {
         if (settled) return;
@@ -169,7 +185,8 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         settled = true;
         clearTimeout(timeoutId);
         const recvAt = Date.now();
-        const rtt = Math.max(0, recvAt - sentAt);
+        const recvPerf = typeof performance !== 'undefined' ? performance.now() : recvAt;
+        const rtt = Math.max(0, recvPerf - sentPerf);
         if (typeof res?.serverNow === 'number' && Number.isFinite(res.serverNow)) {
           const offset = res.serverNow + rtt / 2 - recvAt;
           samples.push({ offset, rtt });
@@ -274,6 +291,7 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     socket.on('disconnect', () => {
       clockCalibratingRef.current = false;
+      clockCalibratedRef.current = false;
       setIsConnected(false);
     });
 
@@ -364,6 +382,17 @@ export const WatchPartyProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     socketRef.current = socket;
     return socket;
   }, [updateClockOffset, calibrateClock, getMemberName]);
+
+  useEffect(() => {
+    if (!room?.roomId) return;
+    const interval = setInterval(() => {
+      const socket = socketRef.current;
+      if (socket && socket.connected) {
+        calibrateClock(socket);
+      }
+    }, 60000);
+    return () => clearInterval(interval);
+  }, [room?.roomId, calibrateClock]);
 
   useEffect(() => {
     return () => {
